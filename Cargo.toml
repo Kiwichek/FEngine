@@ -1,0 +1,71 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fengine-math",
+    "crates/fengine-vfs",
+    "crates/fengine-rhi",
+    "crates/fengine-scene",
+    "crates/fengine-audio",
+    "crates/fengine-script",
+    "crates/fengine-ui",
+    "crates/fengine-core",
+    "crates/fengine-editor",
+    "examples/sandbox",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["FEngine Team"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Windowing & handles
+winit = "0.30"
+raw-window-handle = "0.6"
+
+# Graphics: Vulkan (Windows / Android) & Metal (iOS / macOS)
+ash = "0.38"
+ash-window = "0.13"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+objc2-quartz-core = "0.3"
+
+# Shader translation (WGSL/GLSL -> SPIR-V / MSL)
+naga = { version = "24", features = ["wgsl-in", "spv-out", "msl-out"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+# Math, Physics, Audio, 3D Assets
+glam = { version = "0.29", features = ["bytemuck", "serde"] }
+rapier3d = "0.23"
+kira = "0.10"
+gltf = "1.4"
+
+# Scripting (Luau)
+mlua = { version = "0.10", features = ["luau", "serialize", "send"] }
+
+# UI & Editor
+egui = "0.34"
+egui-winit = "0.34"
+egui_dock = ">=0.15, <0.20"
+transform-gizmo-egui = "0.9"
+egui-snarl = ">=0.6, <0.11"
+rfd = "0.15"
+
+# VFS, Serialization & File System
+vfs = "0.12"
+directories = "6"
+walkdir = "2"
+notify = "8"
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ndk = "0.9"
+
+# Utilities & Logging
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+env_logger = "0.11"
+thiserror = "2"
+slotmap = { version = "1", features = ["serde"] }

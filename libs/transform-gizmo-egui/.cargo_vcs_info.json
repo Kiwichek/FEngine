@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "bdf2fff085eee3570f84fc9c8e49689d35a53a0b"
+  },
+  "path_in_vcs": "crates/transform-gizmo-egui"
+}

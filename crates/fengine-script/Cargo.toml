@@ -1,0 +1,11 @@
+[package]
+name = "fengine-script"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fengine-math = { path = "../fengine-math" }
+fengine-scene = { path = "../fengine-scene" }
+mlua = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }

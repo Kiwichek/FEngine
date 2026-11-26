@@ -1,0 +1,14 @@
+[package]
+name = "fengine-scene"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fengine-math = { path = "../fengine-math" }
+rapier3d = { workspace = true }
+gltf = { workspace = true }
+slotmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }

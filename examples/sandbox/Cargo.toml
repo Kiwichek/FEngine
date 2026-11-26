@@ -1,0 +1,13 @@
+[package]
+name = "sandbox"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fengine-core = { path = "../../crates/fengine-core" }
+fengine-math = { path = "../../crates/fengine-math" }
+fengine-scene = { path = "../../crates/fengine-scene" }
+fengine-script = { path = "../../crates/fengine-script" }
+egui = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
