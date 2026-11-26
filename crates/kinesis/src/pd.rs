@@ -61,14 +61,14 @@ pub fn apply_joint_pd_servo(
     let (axis, angle) = q_err.to_axis_angle();
     let angle = if angle.is_finite() { angle } else { 0.0 };
 
-    // Semi-implicit critically damped velocity target (strictly stable for any dt)
-    let stiffness_gain = (natural_freq * 0.90).clamp(1.0, 32.0);
-    let desired_rel_w = axis * (angle * stiffness_gain).clamp(-18.0, 18.0);
+    // Semi-implicit critically damped PD: positional stiffness supports multi-bone chains
+    // while keeping relative velocity damping bounded (0..0.65) and frame-rate independent (min=0).
+    let stiffness_gain = (natural_freq * 1.0).clamp(1.0, 32.0);
+    let desired_rel_w = axis * (angle * stiffness_gain).clamp(-10.5, 10.5);
     let rel_w = child_angvel - parent_angvel;
 
-    // Fraction of velocity error corrected this step (<= 0.72 prevents damping sign-flip oscillation)
-    let blend = (damping_ratio * natural_freq * dt * 1.4).clamp(0.05, 0.72);
-    let dw = (desired_rel_w - rel_w) * blend;
+    let pos_blend = (natural_freq * dt * 1.9).min(0.80);
+    let damp_blend = (damping_ratio * natural_freq * dt * 1.35).min(0.65);
 
     let inv_i_sum = child_inv_i + parent_inv_i;
     let eff_inertia = if inv_i_sum.determinant().abs() > 1e-10 {
@@ -77,7 +77,9 @@ pub fn apply_joint_pd_servo(
         Mat3::IDENTITY * 0.05
     };
 
-    let mut impulse = eff_inertia * dw;
+    let imp_pos = eff_inertia * (desired_rel_w * pos_blend) * 2.0;
+    let imp_damp = eff_inertia * (-rel_w * damp_blend);
+    let mut impulse = imp_pos + imp_damp;
     let max_imp = max_torque * dt;
     let len_sq = impulse.length_squared();
     if len_sq > max_imp * max_imp {
@@ -127,11 +129,24 @@ pub fn apply_world_upright_torque(
     let (axis, angle) = q_err.to_axis_angle();
     let angle = if angle.is_finite() { angle } else { 0.0 };
 
-    let desired_w = axis * (angle * natural_freq * 0.65).clamp(-12.0, 12.0);
-    let blend = (damping_ratio * natural_freq * dt * 1.4).clamp(0.05, 0.72) * authority.clamp(0.0, 1.0);
-    let dw = (desired_w - angvel) * blend;
+    let desired_speed = (angle * natural_freq * 0.75).clamp(0.0, 5.2);
+    let desired_w = axis * desired_speed;
+    let auth = authority.clamp(0.0, 1.0);
+    let pos_blend = (natural_freq * dt * 1.85).min(0.80) * auth;
+    let damp_blend = (damping_ratio * natural_freq * dt * 1.35).min(0.65) * auth;
 
-    let mut impulse = inertia * dw;
+    // Velocity-capped upright torque: supply torso-scale inertia (~0.45 kg*m^2 floor) to beat
+    // gravity from deep forward stoops, while damping uses exact local inertia so motion stays smooth.
+    let speed_along = angvel.dot(axis);
+    let imp_pos = if speed_along < desired_speed {
+        let deficit = desired_w - axis * speed_along.max(0.0);
+        let upright_inertia = inertia + Mat3::IDENTITY * 0.45;
+        upright_inertia * (deficit * pos_blend) * 2.0
+    } else {
+        Vec3::ZERO
+    };
+    let imp_damp = inertia * (-angvel * damp_blend);
+    let mut impulse = imp_pos + imp_damp;
     let max_imp = max_torque * authority * dt;
     if impulse.length_squared() > max_imp * max_imp {
         impulse = impulse.normalize_or_zero() * max_imp;

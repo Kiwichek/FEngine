@@ -96,14 +96,55 @@ fn test_standing_balance_stability() {
 
     world.step_character(&mut ch, 180);
 
-    let pelvis_y = world.bodies.get(ch.rig.body(BoneId::Pelvis)).unwrap().position().translation.y;
+    let pelvis_rb = world.bodies.get(ch.rig.body(BoneId::Pelvis)).unwrap();
+    let chest_rb = world.bodies.get(ch.rig.body(BoneId::Chest)).unwrap();
+    let head_rb = world.bodies.get(ch.rig.body(BoneId::Head)).unwrap();
+    let pelvis_pos = pelvis_rb.position().translation;
+    let chest_up = (kinesis::rig::na_rot_to_glam(*chest_rb.rotation()) * Vec3::Y).y;
+    let head_up = (kinesis::rig::na_rot_to_glam(*head_rb.rotation()) * Vec3::Y).y;
+    let head_pos = head_rb.position().translation;
+
+    let pelvis_y = pelvis_pos.y;
     assert!(pelvis_y > 0.72, "Character collapsed: pelvis_y = {pelvis_y}");
     assert!(pelvis_y < 1.20, "Character exploded: pelvis_y = {pelvis_y}");
+    assert!(chest_up > 0.95, "Chest slumped: chest_up.y = {chest_up}");
+    assert!(head_up > 0.93, "Head drooped: head_up.y = {head_up}");
+    assert!(
+        (head_pos.z - pelvis_pos.z).abs() < 0.08,
+        "Spine hunched forward/back: head_z={}, pelvis_z={}",
+        head_pos.z,
+        pelvis_pos.z
+    );
     assert!(
         matches!(ch.state, BehaviorState::BalancedStanding | BehaviorState::Staggering),
         "Unexpected standing state: {:?}",
         ch.state
     );
+
+    // Also verify crisp posture at high frame rate (140 FPS like GPU editor loop)
+    let dt_hi = 1.0 / 140.0;
+    world.integration_parameters.dt = dt_hi;
+    for _ in 0..280 {
+        world.query_pipeline.update(&world.colliders);
+        ch.step(dt_hi, &mut world.bodies, &world.colliders, &mut world.impulse_joints, &world.query_pipeline);
+        world.physics_pipeline.step(
+            &world.gravity,
+            &world.integration_parameters,
+            &mut world.island_manager,
+            &mut world.broad_phase,
+            &mut world.narrow_phase,
+            &mut world.bodies,
+            &mut world.colliders,
+            &mut world.impulse_joints,
+            &mut world.multibody_joints,
+            &mut world.ccd_solver,
+            None,
+            &(),
+            &(),
+        );
+    }
+    let head_hi_up = (kinesis::rig::na_rot_to_glam(*world.bodies.get(ch.rig.body(BoneId::Head)).unwrap().rotation()) * Vec3::Y).y;
+    assert!(head_hi_up > 0.93, "Head drooped at 140 FPS: head_hi_up = {head_hi_up}");
 }
 
 #[test]
@@ -176,6 +217,22 @@ fn test_grab_rail_when_falling_near_bar() {
         }
     }
     assert!(saw_grab, "Character should grab nearby handrail when falling; final state={:?}", ch.state);
+
+    // Step forward cleanly: grab should time out/release with cooldown, character drops and stands back up
+    let mut dropped_and_recovered = false;
+    for _ in 0..480 {
+        world.step_character(&mut ch, 1);
+        let py = world.bodies.get(ch.rig.body(BoneId::Pelvis)).unwrap().position().translation.y;
+        if matches!(ch.state, BehaviorState::BalancedStanding | BehaviorState::Staggering) && py > 0.72 {
+            dropped_and_recovered = true;
+            break;
+        }
+    }
+    assert!(
+        dropped_and_recovered,
+        "Character stayed hanging forever instead of dropping and getting up! state={:?}",
+        ch.state
+    );
 }
 
 #[test]
@@ -197,7 +254,7 @@ fn test_car_hit_knockdown_and_procedural_getup() {
     // Track state progression across airborne / ground writhe / procedural get-up
     let mut saw_airborne_or_writhe = false;
     let mut saw_getup = false;
-    for _ in 0..480 {
+    for _ in 0..540 {
         world.step_character(&mut ch, 1);
         if matches!(ch.state, BehaviorState::AirborneBrace | BehaviorState::GroundedWrithe) {
             saw_airborne_or_writhe = true;
@@ -287,6 +344,174 @@ fn test_bone_transforms_and_zero_self_explosion() {
             "Limb {:?} drifted/exploded away from pelvis: dist={}",
             bt.bone,
             bt.position.distance(pelvis_pos)
+        );
+    }
+}
+
+#[test]
+fn test_getup_from_supine_on_back_without_hopping() {
+    let mut world = TestWorld::new();
+    let mut ch = KinesisCharacter::spawn(
+        Vec3::ZERO,
+        0.0,
+        KinesisConfig::default(),
+        &mut world.bodies,
+        &mut world.colliders,
+        &mut world.impulse_joints,
+    );
+    world.step_character(&mut ch, 20);
+
+    // Knock flat backward onto his back (supine)
+    ch.apply_hit_impulse(
+        BoneId::Chest,
+        Vec3::new(0.0, 0.0, -95.0),
+        Vec3::new(0.0, 1.33, 0.0),
+        &mut world.bodies,
+    );
+    world.step_character(&mut ch, 110);
+
+    // Wait for auto get-up from supine and verify he stands all the way up cleanly at realistic pace
+    let mut max_pelvis_y_while_lying = 0.0f32;
+    let mut max_yaw_angvel = 0.0f32;
+    let mut stood_up = false;
+    let mut first_getup_frame: Option<usize> = None;
+    let mut stood_frame: Option<usize> = None;
+    for f in 0..480 {
+        world.step_character(&mut ch, 1);
+        let rb = world.bodies.get(ch.rig.body(BoneId::Pelvis)).unwrap();
+        let py = rb.position().translation.y;
+        let up_dot = (kinesis::rig::na_rot_to_glam(*rb.rotation()) * Vec3::Y).y;
+        if up_dot < 0.35 {
+            max_pelvis_y_while_lying = max_pelvis_y_while_lying.max(py);
+        }
+        if ch.state == BehaviorState::GettingUp {
+            if first_getup_frame.is_none() {
+                first_getup_frame = Some(f);
+            }
+            max_yaw_angvel = max_yaw_angvel.max(rb.angvel().y.abs());
+        }
+        if ch.state == BehaviorState::BalancedStanding && py > 0.72 {
+            stood_up = true;
+            stood_frame = Some(f);
+            break;
+        }
+    }
+
+    let final_py = world.bodies.get(ch.rig.body(BoneId::Pelvis)).unwrap().position().translation.y;
+    assert!(
+        max_pelvis_y_while_lying < 0.55,
+        "Character hopped while lying flat on back: max_pelvis_y_while_lying={max_pelvis_y_while_lying}"
+    );
+    assert!(
+        max_yaw_angvel < 4.5,
+        "Character spun too fast during get-up: max_yaw_angvel={max_yaw_angvel}"
+    );
+    if let (Some(start_f), Some(end_f)) = (first_getup_frame, stood_frame) {
+        let getup_secs = (end_f - start_f) as f32 / 60.0;
+        assert!(
+            getup_secs >= 1.2,
+            "Get-up happened unrealistically fast ({getup_secs:.2}s)"
+        );
+    }
+    assert!(
+        stood_up,
+        "Character failed to stand up cleanly from lying on back! final_state={:?}, final_pelvis_y={final_py}",
+        ch.state
+    );
+}
+
+#[test]
+fn test_crouched_stooped_actor_straightens_without_jumping() {
+    let mut world = TestWorld::new();
+    let mut ch = KinesisCharacter::spawn(
+        Vec3::ZERO,
+        0.0,
+        KinesisConfig::default(),
+        &mut world.bodies,
+        &mut world.colliders,
+        &mut world.impulse_joints,
+    );
+    world.step_character(&mut ch, 15);
+
+    // Push character forward into a deep stooped crouch while feet stay planted
+    ch.apply_shove(Vec3::new(0.0, -0.3, 1.0), 80.0, &mut world.bodies);
+    world.step_character(&mut ch, 30);
+
+    let mut recovered = false;
+    let mut max_py = 0.0f32;
+    for _ in 0..420 {
+        world.step_character(&mut ch, 1);
+        let rb = world.bodies.get(ch.rig.body(BoneId::Pelvis)).unwrap();
+        let py = rb.position().translation.y;
+        max_py = max_py.max(py);
+        let chest_up = (kinesis::rig::na_rot_to_glam(*world.bodies.get(ch.rig.body(BoneId::Chest)).unwrap().rotation()) * Vec3::Y).y;
+        if ch.state == BehaviorState::BalancedStanding && py > 0.75 && chest_up > 0.90 {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(max_py < 1.15, "Character had to jump to stand up! max_py={max_py}");
+    assert!(recovered, "Character remained stuck stooped! final_state={:?}", ch.state);
+}
+
+#[test]
+fn test_getup_from_prone_side_and_car_hit_reaches_standing() {
+    for (label, impulse, dt) in [
+        ("prone_forward", Vec3::new(0.0, 0.0, 95.0), 1.0 / 60.0),
+        ("left_side_fall", Vec3::new(-95.0, 0.0, 15.0), 1.0 / 60.0),
+        ("supine_30fps", Vec3::new(0.0, 0.0, -95.0), 1.0 / 30.0),
+    ] {
+        let mut world = TestWorld::new();
+        let mut ch = KinesisCharacter::spawn(
+            Vec3::ZERO,
+            0.3,
+            KinesisConfig::default(),
+            &mut world.bodies,
+            &mut world.colliders,
+            &mut world.impulse_joints,
+        );
+        let step_n = |w: &mut TestWorld, c: &mut KinesisCharacter, frames: usize| {
+            w.integration_parameters.dt = dt;
+            for _ in 0..frames {
+                w.query_pipeline.update(&w.colliders);
+                c.step(dt, &mut w.bodies, &w.colliders, &mut w.impulse_joints, &w.query_pipeline);
+                w.physics_pipeline.step(
+                    &w.gravity,
+                    &w.integration_parameters,
+                    &mut w.island_manager,
+                    &mut w.broad_phase,
+                    &mut w.narrow_phase,
+                    &mut w.bodies,
+                    &mut w.colliders,
+                    &mut w.impulse_joints,
+                    &mut w.multibody_joints,
+                    &mut w.ccd_solver,
+                    None,
+                    &(),
+                    &(),
+                );
+            }
+        };
+
+        step_n(&mut world, &mut ch, 15);
+        ch.apply_hit_impulse(BoneId::Chest, impulse, Vec3::new(0.0, 1.33, 0.0), &mut world.bodies);
+
+        let frames_wait = (7.0 / dt) as usize;
+        let mut stood = false;
+        let settle = (1.8 / dt) as usize;
+        for f in 0..frames_wait {
+            step_n(&mut world, &mut ch, 1);
+            let py = world.bodies.get(ch.rig.body(BoneId::Pelvis)).unwrap().position().translation.y;
+            if f > settle && matches!(ch.state, BehaviorState::BalancedStanding | BehaviorState::Staggering) && py > 0.72 {
+                stood = true;
+                break;
+            }
+        }
+        let final_py = world.bodies.get(ch.rig.body(BoneId::Pelvis)).unwrap().position().translation.y;
+        assert!(
+            stood,
+            "Failed to stand cleanly in scenario '{label}': state={:?}, final_pelvis_y={final_py}",
+            ch.state
         );
     }
 }
