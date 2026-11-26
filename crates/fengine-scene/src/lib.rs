@@ -1,8 +1,11 @@
 pub mod mesh;
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use fengine_math::{Mat4, Quat, Transform, Vec3};
+pub use kinesis;
+use kinesis::{BehaviorPreset, BoneId, KinesisCharacter, KinesisConfig};
 use rapier3d::prelude::*;
 use serde::{Deserialize, Serialize};
 use slotmap::{new_key_type, SlotMap};
@@ -110,6 +113,27 @@ pub struct ScriptComponent {
     pub path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RagdollComponent {
+    pub preset: BehaviorPreset,
+    pub muscle_strength: f32,
+    pub balance_strength: f32,
+    pub grab_enabled: bool,
+    pub auto_get_up: bool,
+}
+
+impl Default for RagdollComponent {
+    fn default() -> Self {
+        Self {
+            preset: BehaviorPreset::Normal,
+            muscle_strength: 1.0,
+            balance_strength: 1.0,
+            grab_enabled: true,
+            auto_get_up: true,
+        }
+    }
+}
+
 /// A single node in the scene hierarchy (Godot/Unity style).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
@@ -122,6 +146,8 @@ pub struct Node {
     pub light: Option<LightComponent>,
     pub physics: Option<PhysicsComponent>,
     pub script: Option<ScriptComponent>,
+    #[serde(default)]
+    pub ragdoll: Option<RagdollComponent>,
     #[serde(skip)]
     pub rigid_body: Option<RigidBodyHandle>,
 }
@@ -138,6 +164,7 @@ impl Node {
             light: None,
             physics: None,
             script: None,
+            ragdoll: None,
             rigid_body: None,
         }
     }
@@ -166,6 +193,8 @@ pub struct SceneWorld {
     pub impulse_joint_set: ImpulseJointSet,
     pub multibody_joint_set: MultibodyJointSet,
     pub ccd_solver: CCDSolver,
+    pub query_pipeline: QueryPipeline,
+    pub ragdolls: HashMap<NodeId, KinesisCharacter>,
 }
 
 impl SceneWorld {
@@ -187,6 +216,8 @@ impl SceneWorld {
             impulse_joint_set: ImpulseJointSet::new(),
             multibody_joint_set: MultibodyJointSet::new(),
             ccd_solver: CCDSolver::new(),
+            query_pipeline: QueryPipeline::new(),
+            ragdolls: HashMap::new(),
         }
     }
 
@@ -256,6 +287,15 @@ impl SceneWorld {
                     true,
                 );
             }
+            if let Some(ch) = self.ragdolls.remove(&node_id) {
+                ch.rig.despawn(
+                    &mut self.rigid_body_set,
+                    &mut self.island_manager,
+                    &mut self.collider_set,
+                    &mut self.impulse_joint_set,
+                    &mut self.multibody_joint_set,
+                );
+            }
         }
     }
 
@@ -301,6 +341,8 @@ impl SceneWorld {
         self.impulse_joint_set = ImpulseJointSet::new();
         self.multibody_joint_set = MultibodyJointSet::new();
         self.ccd_solver = CCDSolver::new();
+        self.query_pipeline = QueryPipeline::new();
+        self.ragdolls.clear();
 
         let ids: Vec<NodeId> = self.nodes.keys().collect();
         for id in ids {
@@ -309,6 +351,25 @@ impl SceneWorld {
             };
             if !node.enabled {
                 continue;
+            }
+            if let Some(rag) = node.ragdoll.as_ref() {
+                let fwd = node.transform.rotation * Vec3::Z;
+                let yaw = fwd.x.atan2(fwd.z);
+                let mut cfg = KinesisConfig::default();
+                cfg.apply_preset(rag.preset);
+                cfg.muscle_strength = rag.muscle_strength;
+                cfg.balance_strength = rag.balance_strength;
+                cfg.grab_enabled = rag.grab_enabled;
+                cfg.auto_get_up = rag.auto_get_up;
+                let ch = KinesisCharacter::spawn(
+                    node.transform.translation,
+                    yaw,
+                    cfg,
+                    &mut self.rigid_body_set,
+                    &mut self.collider_set,
+                    &mut self.impulse_joint_set,
+                );
+                self.ragdolls.insert(id, ch);
             }
             let Some(phys) = node.physics else {
                 if let Some(n) = self.nodes.get_mut(id) {
@@ -346,11 +407,25 @@ impl SceneWorld {
                 n.rigid_body = Some(handle);
             }
         }
+        self.query_pipeline.update(&self.collider_set);
     }
 
-    /// Steps Rapier3D physics and syncs rigid body transforms back to scene nodes.
+    /// Steps Rapier3D physics + Kinesis active ragdolls and syncs transforms back to scene nodes.
     pub fn step_physics(&mut self, dt: f32) {
-        self.integration_parameters.dt = dt.clamp(1.0 / 240.0, 1.0 / 15.0);
+        let clamped_dt = dt.clamp(1.0 / 240.0, 1.0 / 15.0);
+        self.integration_parameters.dt = clamped_dt;
+        self.query_pipeline.update(&self.collider_set);
+
+        for ch in self.ragdolls.values_mut() {
+            ch.step(
+                clamped_dt,
+                &mut self.rigid_body_set,
+                &self.collider_set,
+                &mut self.impulse_joint_set,
+                &self.query_pipeline,
+            );
+        }
+
         self.physics_pipeline.step(
             &self.gravity,
             &self.integration_parameters,
@@ -367,7 +442,16 @@ impl SceneWorld {
             &(),
         );
 
-        for (_, node) in self.nodes.iter_mut() {
+        self.query_pipeline.update(&self.collider_set);
+
+        for (id, node) in self.nodes.iter_mut() {
+            if let Some(ch) = self.ragdolls.get(&id) {
+                if let Some(pelvis) = self.rigid_body_set.get(ch.rig.body(BoneId::Pelvis)) {
+                    let t = pelvis.translation();
+                    node.transform.translation = Vec3::new(t.x, t.y - 0.92, t.z);
+                }
+                continue;
+            }
             if let Some(handle) = node.rigid_body {
                 if let Some(rb) = self.rigid_body_set.get(handle) {
                     if rb.is_dynamic() {
@@ -377,6 +461,124 @@ impl SceneWorld {
                         node.transform.rotation = Quat::from_xyzw(r.i, r.j, r.k, r.w);
                     }
                 }
+            }
+        }
+    }
+
+    /// Raycasts against Rapier3D colliders and identifies any hit Kinesis active ragdoll bone.
+    pub fn raycast_ragdoll_bone(
+        &self,
+        ray_origin: Vec3,
+        ray_dir: Vec3,
+    ) -> Option<(NodeId, BoneId, Vec3, f32)> {
+        let dir = ray_dir.normalize_or_zero();
+        if dir.length_squared() < 1e-6 {
+            return None;
+        }
+        let ray = Ray::new(
+            point![ray_origin.x, ray_origin.y, ray_origin.z],
+            vector![dir.x, dir.y, dir.z],
+        );
+        let (col_h, toi) = self.query_pipeline.cast_ray(
+            &self.rigid_body_set,
+            &self.collider_set,
+            &ray,
+            250.0,
+            true,
+            QueryFilter::new().exclude_sensors(),
+        )?;
+        let hit_point = ray_origin + dir * toi;
+        for (&node_id, ch) in &self.ragdolls {
+            if let Some(bone) = ch.rig.bone_for_collider(col_h) {
+                return Some((node_id, bone, hit_point, toi));
+            }
+        }
+        None
+    }
+
+    pub fn shove_ragdoll(&mut self, node_id: Option<NodeId>, dir: Vec3, strength: f32) {
+        for (&id, ch) in self.ragdolls.iter_mut() {
+            if node_id.is_none() || node_id == Some(id) {
+                ch.apply_shove(dir, strength, &mut self.rigid_body_set);
+            }
+        }
+    }
+
+    pub fn hit_ragdoll_bone(
+        &mut self,
+        node_id: Option<NodeId>,
+        bone: BoneId,
+        impulse: Vec3,
+        hit_point: Option<Vec3>,
+    ) {
+        for (&id, ch) in self.ragdolls.iter_mut() {
+            if node_id.is_none() || node_id == Some(id) {
+                let pt = hit_point.unwrap_or_else(|| {
+                    self.rigid_body_set
+                        .get(ch.rig.body(bone))
+                        .map(|rb| {
+                            let t = rb.position().translation;
+                            Vec3::new(t.x, t.y, t.z)
+                        })
+                        .unwrap_or(Vec3::ZERO)
+                });
+                ch.apply_hit_impulse(bone, impulse, pt, &mut self.rigid_body_set);
+            }
+        }
+    }
+
+    pub fn car_hit_ragdoll(&mut self, node_id: Option<NodeId>, dir: Vec3, speed: f32) {
+        for (&id, ch) in self.ragdolls.iter_mut() {
+            if node_id.is_none() || node_id == Some(id) {
+                ch.trigger_car_hit(dir, speed, &mut self.rigid_body_set);
+            }
+        }
+    }
+
+    pub fn set_ragdoll_preset(&mut self, node_id: Option<NodeId>, preset: BehaviorPreset) {
+        for (id, node) in self.nodes.iter_mut() {
+            if node_id.is_some() && node_id != Some(id) {
+                continue;
+            }
+            if let Some(rag) = node.ragdoll.as_mut() {
+                let mut cfg = KinesisConfig::default();
+                cfg.apply_preset(preset);
+                rag.preset = preset;
+                rag.muscle_strength = cfg.muscle_strength;
+                rag.balance_strength = cfg.balance_strength;
+            }
+        }
+        for (&id, ch) in self.ragdolls.iter_mut() {
+            if node_id.is_none() || node_id == Some(id) {
+                ch.config.apply_preset(preset);
+            }
+        }
+    }
+
+    pub fn sync_ragdoll_config_from_node(&mut self, node_id: NodeId) {
+        if let (Some(node), Some(ch)) = (self.nodes.get(node_id), self.ragdolls.get_mut(&node_id)) {
+            if let Some(rag) = node.ragdoll.as_ref() {
+                ch.config.apply_preset(rag.preset);
+                ch.config.muscle_strength = rag.muscle_strength;
+                ch.config.balance_strength = rag.balance_strength;
+                ch.config.grab_enabled = rag.grab_enabled;
+                ch.config.auto_get_up = rag.auto_get_up;
+            }
+        }
+    }
+
+    pub fn force_ragdoll_get_up(&mut self, node_id: Option<NodeId>) {
+        for (&id, ch) in self.ragdolls.iter_mut() {
+            if node_id.is_none() || node_id == Some(id) {
+                ch.force_get_up();
+            }
+        }
+    }
+
+    pub fn release_ragdoll_grabs(&mut self, node_id: Option<NodeId>) {
+        for (&id, ch) in self.ragdolls.iter_mut() {
+            if node_id.is_none() || node_id == Some(id) {
+                ch.release_grabs(&mut self.impulse_joint_set);
             }
         }
     }
@@ -440,7 +642,7 @@ impl SceneWorld {
             if id == self.root || !node.enabled {
                 continue;
             }
-            if node.mesh_renderer.is_none() && node.light.is_none() {
+            if node.mesh_renderer.is_none() && node.light.is_none() && node.ragdoll.is_none() {
                 continue;
             }
             let world_mat = self.world_matrix(id);
@@ -451,9 +653,15 @@ impl SceneWorld {
                 continue;
             }
 
-            let (bmin, bmax) = match node.mesh_renderer.as_ref().map(|m| &m.mesh) {
-                Some(MeshKind::Plane) => (Vec3::new(-5.0, -0.1, -5.0), Vec3::new(5.0, 0.1, 5.0)),
-                _ => (Vec3::splat(-0.5), Vec3::splat(0.5)),
+            let (bmin, bmax) = if let Some(m) = node.mesh_renderer.as_ref().map(|m| &m.mesh) {
+                match m {
+                    MeshKind::Plane => (Vec3::new(-5.0, -0.1, -5.0), Vec3::new(5.0, 0.1, 5.0)),
+                    _ => (Vec3::splat(-0.5), Vec3::splat(0.5)),
+                }
+            } else if node.ragdoll.is_some() {
+                (Vec3::new(-0.45, 0.0, -0.35), Vec3::new(0.45, 1.80, 0.35))
+            } else {
+                (Vec3::splat(-0.5), Vec3::splat(0.5))
             };
 
             if let Some(t_local) = ray_aabb(local_origin, local_dir, bmin, bmax) {
@@ -541,5 +749,48 @@ fn ray_aabb(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3) -> Option<f32> {
 impl Default for SceneWorld {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scene_ragdoll_snapshot_raycast_and_step() {
+        let mut world = SceneWorld::new();
+        let ground = world.spawn_node("Ground", None);
+        if let Some(n) = world.nodes.get_mut(ground) {
+            n.transform.translation = Vec3::new(0.0, -0.5, 0.0);
+            n.physics = Some(PhysicsComponent {
+                body_type: PhysicsBodyType::Static,
+                half_extents: Vec3::new(15.0, 0.5, 15.0),
+                ..Default::default()
+            });
+        }
+        let actor = world.spawn_node("KinesisActor", None);
+        if let Some(n) = world.nodes.get_mut(actor) {
+            n.ragdoll = Some(RagdollComponent::default());
+        }
+        world.rebuild_physics();
+
+        assert!(world.ragdolls.contains_key(&actor));
+        for _ in 0..30 {
+            world.step_physics(1.0 / 60.0);
+        }
+
+        // Raycast right into Chest height (~1.30m) from front (+Z toward origin)
+        let hit = world.raycast_ragdoll_bone(Vec3::new(0.0, 1.30, 3.0), Vec3::new(0.0, 0.0, -1.0));
+        assert!(hit.is_some(), "Should hit standing ragdoll chest/torso bone");
+        let (hit_id, hit_bone, _, _) = hit.unwrap();
+        assert_eq!(hit_id, actor);
+        assert!(matches!(hit_bone, BoneId::Chest | BoneId::Spine | BoneId::Head | BoneId::Pelvis));
+
+        // JSON snapshot / restore preserves RagdollComponent & respawns ragdoll cleanly
+        let json = serde_json::to_string(&world.snapshot()).unwrap();
+        let snap: SceneSnapshot = serde_json::from_str(&json).unwrap();
+        let mut restored = SceneWorld::new();
+        restored.restore(snap);
+        assert_eq!(restored.ragdolls.len(), 1);
     }
 }

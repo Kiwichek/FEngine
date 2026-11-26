@@ -1463,6 +1463,7 @@ version = "0.1.0"
 dependencies = [
  "fengine-math",
  "gltf",
+ "kinesis",
  "log",
  "rapier3d",
  "serde",
@@ -2148,6 +2149,16 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kinesis"
+version = "0.1.0"
+dependencies = [
+ "glam 0.29.3",
+ "log",
+ "rapier3d",
+ "serde",
 ]
 
 [[package]]

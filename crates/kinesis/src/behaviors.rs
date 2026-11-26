@@ -1,0 +1,1106 @@
+use glam::{EulerRot, Quat, Vec3};
+use rapier3d::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::pd::{apply_joint_pd_servo, apply_world_upright_torque, solve_two_bone_arm_ik};
+use crate::rig::{
+    glam_to_na_vec, na_point_to_glam, na_rot_to_glam, na_vec_to_glam, BoneId, HumanoidRig,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BehaviorPreset {
+    Normal,
+    Drunk,
+    Aggressive,
+    Injured,
+    Limp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BehaviorState {
+    BalancedStanding,
+    Staggering,
+    AirborneBrace,
+    Grabbing,
+    GroundedWrithe,
+    GettingUp,
+    Limp,
+}
+
+impl BehaviorState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BalancedStanding => "Balanced Standing",
+            Self::Staggering => "Staggering / Stepping",
+            Self::AirborneBrace => "Airborne / Brace for Impact",
+            Self::Grabbing => "Grabbing / Hanging",
+            Self::GroundedWrithe => "Grounded / Curl & Writhe",
+            Self::GettingUp => "Procedural Get-Up",
+            Self::Limp => "Limp Ragdoll",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KinesisConfig {
+    pub preset: BehaviorPreset,
+    pub muscle_strength: f32,
+    pub balance_strength: f32,
+    pub natural_frequency: f32,
+    pub damping_ratio: f32,
+    pub step_threshold: f32,
+    pub grab_enabled: bool,
+    pub grab_radius: f32,
+    pub grab_max_hold_secs: f32,
+    pub auto_get_up: bool,
+    pub get_up_delay: f32,
+    pub drunk_sway_intensity: f32,
+}
+
+impl Default for KinesisConfig {
+    fn default() -> Self {
+        Self {
+            preset: BehaviorPreset::Normal,
+            muscle_strength: 1.0,
+            balance_strength: 1.0,
+            natural_frequency: 16.0,
+            damping_ratio: 0.85,
+            step_threshold: 0.16,
+            grab_enabled: true,
+            grab_radius: 0.85,
+            grab_max_hold_secs: 3.5,
+            auto_get_up: true,
+            get_up_delay: 1.2,
+            drunk_sway_intensity: 0.0,
+        }
+    }
+}
+
+impl KinesisConfig {
+    pub fn apply_preset(&mut self, preset: BehaviorPreset) {
+        self.preset = preset;
+        match preset {
+            BehaviorPreset::Normal => {
+                self.muscle_strength = 1.0;
+                self.balance_strength = 1.0;
+                self.drunk_sway_intensity = 0.0;
+                self.step_threshold = 0.16;
+            }
+            BehaviorPreset::Drunk => {
+                self.muscle_strength = 0.72;
+                self.balance_strength = 0.62;
+                self.drunk_sway_intensity = 1.0;
+                self.step_threshold = 0.11;
+            }
+            BehaviorPreset::Aggressive => {
+                self.muscle_strength = 1.25;
+                self.balance_strength = 1.3;
+                self.drunk_sway_intensity = 0.0;
+                self.step_threshold = 0.20;
+            }
+            BehaviorPreset::Injured => {
+                self.muscle_strength = 0.55;
+                self.balance_strength = 0.50;
+                self.drunk_sway_intensity = 0.25;
+                self.step_threshold = 0.12;
+            }
+            BehaviorPreset::Limp => {
+                self.muscle_strength = 0.0;
+                self.balance_strength = 0.0;
+                self.drunk_sway_intensity = 0.0;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HitReactionEvent {
+    pub bone: BoneId,
+    pub world_dir: Vec3,
+    pub intensity: f32,
+    pub remaining_secs: f32,
+    pub hit_local_offset: Vec3,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KinesisDebugInfo {
+    pub state: Option<BehaviorState>,
+    pub com: Vec3,
+    pub com_vel: Vec3,
+    pub capture_point: Vec3,
+    pub support_center: Vec3,
+    pub left_grounded: bool,
+    pub right_grounded: bool,
+    pub predicted_impact: Option<Vec3>,
+    pub grab_targets: [Option<Vec3>; 2],
+}
+
+struct GrabConstraint {
+    joint_handle: ImpulseJointHandle,
+    target_point: Vec3,
+    held_secs: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepSide {
+    Left,
+    Right,
+}
+
+struct StepState {
+    active_side: StepSide,
+    phase: f32,
+    stepping: bool,
+    step_dir_local: Vec3,
+}
+
+impl Default for StepState {
+    fn default() -> Self {
+        Self {
+            active_side: StepSide::Left,
+            phase: 0.0,
+            stepping: false,
+            step_dir_local: Vec3::Z,
+        }
+    }
+}
+
+struct EnvironmentSense {
+    com: Vec3,
+    com_vel: Vec3,
+    capture_point: Vec3,
+    support_center: Vec3,
+    left_grounded: bool,
+    right_grounded: bool,
+    pelvis_pos: Vec3,
+    pelvis_rot: Quat,
+    pelvis_up_dot: f32,
+    pelvis_ground_dist: f32,
+    predicted_impact: Option<Vec3>,
+}
+
+/// Complete Kinesis active ragdoll controller for one character.
+pub struct KinesisCharacter {
+    pub rig: HumanoidRig,
+    pub config: KinesisConfig,
+    pub state: BehaviorState,
+    pub facing_yaw: f32,
+    pub time: f32,
+    step: StepState,
+    hit_reactions: Vec<HitReactionEvent>,
+    bone_injury_timer: [f32; BoneId::COUNT],
+    ground_still_timer: f32,
+    get_up_timer: f32,
+    grab_cooldown: f32,
+    left_grab: Option<GrabConstraint>,
+    right_grab: Option<GrabConstraint>,
+    pub debug: KinesisDebugInfo,
+}
+
+impl KinesisCharacter {
+    pub fn spawn(
+        feet_origin: Vec3,
+        facing_yaw: f32,
+        config: KinesisConfig,
+        bodies: &mut RigidBodySet,
+        colliders: &mut ColliderSet,
+        joints: &mut ImpulseJointSet,
+    ) -> Self {
+        let rig = crate::rig::spawn_humanoid_rig(feet_origin, facing_yaw, bodies, colliders, joints);
+        let initial_state = if config.preset == BehaviorPreset::Limp || config.muscle_strength <= 0.05 {
+            BehaviorState::Limp
+        } else {
+            BehaviorState::BalancedStanding
+        };
+        Self {
+            rig,
+            config,
+            state: initial_state,
+            facing_yaw,
+            time: 0.0,
+            step: StepState::default(),
+            hit_reactions: Vec::new(),
+            bone_injury_timer: [0.0; BoneId::COUNT],
+            ground_still_timer: 0.0,
+            get_up_timer: 0.0,
+            grab_cooldown: 0.0,
+            left_grab: None,
+            right_grab: None,
+            debug: KinesisDebugInfo::default(),
+        }
+    }
+
+    /// Triggers a localized GTA IV-style directional bullet / hit reaction on `bone`.
+    pub fn apply_hit_impulse(
+        &mut self,
+        bone: BoneId,
+        impulse: Vec3,
+        hit_world_point: Vec3,
+        bodies: &mut RigidBodySet,
+    ) {
+        let handle = self.rig.body(bone);
+        let mut local_offset = Vec3::ZERO;
+        if let Some(rb) = bodies.get_mut(handle) {
+            let pos = na_vec_to_glam(rb.position().translation.vector);
+            local_offset = hit_world_point - pos;
+            rb.apply_impulse_at_point(
+                glam_to_na_vec(impulse),
+                point![hit_world_point.x, hit_world_point.y, hit_world_point.z],
+                true,
+            );
+        }
+
+        let mag = impulse.length();
+        let intensity = (mag / 18.0).clamp(0.25, 1.5);
+        self.hit_reactions.push(HitReactionEvent {
+            bone,
+            world_dir: impulse.normalize_or_zero(),
+            intensity,
+            remaining_secs: 0.85,
+            hit_local_offset: local_offset,
+        });
+
+        // Temporary neuromuscular weakening on hit limb (e.g. knee buckle on leg shot)
+        self.bone_injury_timer[bone as usize] = 0.9;
+        if let Some(parent) = bone.parent() {
+            self.bone_injury_timer[parent as usize] = 0.55;
+        }
+    }
+
+    /// Shoves the character horizontally in the chest/pelvis (tests stagger & recovery stepping).
+    pub fn apply_shove(&mut self, dir: Vec3, strength: f32, bodies: &mut RigidBodySet) {
+        let d = Vec3::new(dir.x, 0.12, dir.z).normalize_or_zero();
+        for (bone, weight) in [(BoneId::Chest, 0.55), (BoneId::Pelvis, 0.45)] {
+            if let Some(rb) = bodies.get(self.rig.body(bone)) {
+                let p = na_vec_to_glam(rb.position().translation.vector);
+                self.apply_hit_impulse(bone, d * (strength * weight), p, bodies);
+            }
+        }
+    }
+
+    /// Simulates a GTA IV car impact: leg sweep + upward hood-toss impulse + brief stun.
+    pub fn trigger_car_hit(&mut self, car_dir: Vec3, speed: f32, bodies: &mut RigidBodySet) {
+        let fwd = Vec3::new(car_dir.x, 0.0, car_dir.z).normalize_or_zero();
+        let leg_imp = (fwd * 1.1 + Vec3::Y * 0.55) * (speed * 9.0);
+        let pelvis_imp = (fwd * 0.8 + Vec3::Y * 0.75) * (speed * 14.0);
+
+        for bone in [BoneId::LeftThigh, BoneId::RightThigh, BoneId::Pelvis] {
+            if let Some(rb) = bodies.get(self.rig.body(bone)) {
+                let p = na_vec_to_glam(rb.position().translation.vector);
+                let imp = if bone == BoneId::Pelvis { pelvis_imp } else { leg_imp };
+                self.apply_hit_impulse(bone, imp, p, bodies);
+            }
+        }
+        self.bone_injury_timer[BoneId::LeftThigh as usize] = 1.4;
+        self.bone_injury_timer[BoneId::RightThigh as usize] = 1.4;
+        self.bone_injury_timer[BoneId::LeftShin as usize] = 1.4;
+        self.bone_injury_timer[BoneId::RightShin as usize] = 1.4;
+    }
+
+    pub fn release_grabs(&mut self, joints: &mut ImpulseJointSet) {
+        if let Some(g) = self.left_grab.take() {
+            joints.remove(g.joint_handle, true);
+        }
+        if let Some(g) = self.right_grab.take() {
+            joints.remove(g.joint_handle, true);
+        }
+        self.grab_cooldown = 0.6;
+    }
+
+    pub fn force_get_up(&mut self) {
+        if self.state != BehaviorState::Limp {
+            self.state = BehaviorState::GettingUp;
+            self.get_up_timer = 0.0;
+        }
+    }
+
+    /// Main per-physics-step update: senses environment, runs behavior FSM, computes procedural
+    /// target pose + 2-bone IK + balance torques + PD joint muscles.
+    pub fn step(
+        &mut self,
+        dt: f32,
+        bodies: &mut RigidBodySet,
+        colliders: &ColliderSet,
+        joints: &mut ImpulseJointSet,
+        query_pipeline: &QueryPipeline,
+    ) {
+        if dt <= 0.0 {
+            return;
+        }
+        self.time += dt;
+        self.grab_cooldown = (self.grab_cooldown - dt).max(0.0);
+
+        // Decay hit reactions & local bone injury timers
+        for hr in &mut self.hit_reactions {
+            hr.remaining_secs -= dt;
+        }
+        self.hit_reactions.retain(|hr| hr.remaining_secs > 0.0);
+        for t in &mut self.bone_injury_timer {
+            *t = (*t - dt).max(0.0);
+        }
+
+        let sense = self.sense_environment(bodies, colliders, query_pipeline);
+        self.update_state_machine(&sense, dt, joints);
+
+        if self.state == BehaviorState::Limp {
+            self.debug = KinesisDebugInfo {
+                state: Some(BehaviorState::Limp),
+                com: sense.com,
+                com_vel: sense.com_vel,
+                capture_point: sense.capture_point,
+                support_center: sense.support_center,
+                left_grounded: sense.left_grounded,
+                right_grounded: sense.right_grounded,
+                predicted_impact: sense.predicted_impact,
+                grab_targets: [None, None],
+            };
+            return;
+        }
+
+        // Build target local rotations for every child joint
+        let mut target_pose = default_standing_local_pose();
+        let mut grab_targets = [None, None];
+
+        match self.state {
+            BehaviorState::BalancedStanding | BehaviorState::Staggering => {
+                self.apply_balance_and_stepping(&sense, &mut target_pose, dt, bodies);
+                if self.config.grab_enabled && self.state == BehaviorState::Staggering {
+                    grab_targets = self.update_grab_reflex(
+                        &sense,
+                        &mut target_pose,
+                        dt,
+                        bodies,
+                        colliders,
+                        joints,
+                        query_pipeline,
+                    );
+                }
+            }
+            BehaviorState::AirborneBrace => {
+                self.apply_airborne_brace(&sense, &mut target_pose);
+                if self.config.grab_enabled {
+                    grab_targets = self.update_grab_reflex(
+                        &sense,
+                        &mut target_pose,
+                        dt,
+                        bodies,
+                        colliders,
+                        joints,
+                        query_pipeline,
+                    );
+                }
+            }
+            BehaviorState::Grabbing => {
+                grab_targets = self.update_grab_reflex(
+                    &sense,
+                    &mut target_pose,
+                    dt,
+                    bodies,
+                    colliders,
+                    joints,
+                    query_pipeline,
+                );
+                // Keep legs slightly tucked while hanging
+                target_pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-0.45);
+                target_pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(0.85);
+                target_pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-0.35);
+                target_pose[BoneId::RightShin as usize] = Quat::from_rotation_x(0.75);
+            }
+            BehaviorState::GroundedWrithe => {
+                self.apply_curl_and_writhe(&sense, &mut target_pose);
+            }
+            BehaviorState::GettingUp => {
+                self.apply_procedural_get_up(&sense, &mut target_pose, dt, bodies);
+            }
+            BehaviorState::Limp => {}
+        }
+
+        // Layer localized bullet/hit flinch & wound-clutch reactions on top
+        self.apply_hit_reaction_overlays(&sense, &mut target_pose, bodies);
+
+        // Drive all 15 joints with inertia-scaled Quaternion PD muscle servos
+        let base_freq = self.config.natural_frequency * self.config.muscle_strength.max(0.0);
+        let zeta = self.config.damping_ratio;
+        let state_stiffness_mul = match self.state {
+            BehaviorState::BalancedStanding => 1.0,
+            BehaviorState::Staggering => 0.90,
+            BehaviorState::AirborneBrace => 0.78,
+            BehaviorState::Grabbing => 0.85,
+            BehaviorState::GroundedWrithe => 0.48,
+            BehaviorState::GettingUp => 1.15,
+            BehaviorState::Limp => 0.0,
+        };
+
+        for joint in &self.rig.joints {
+            let child_idx = joint.child as usize;
+            let injury_mul = if self.bone_injury_timer[child_idx] > 0.0 {
+                0.28
+            } else {
+                1.0
+            };
+            let freq = base_freq * joint.stiffness_scale * state_stiffness_mul * injury_mul;
+            let max_t = joint.max_torque * self.config.muscle_strength.max(0.2);
+
+            apply_joint_pd_servo(
+                self.rig.body(joint.parent),
+                self.rig.body(joint.child),
+                &self.rig.specs[child_idx],
+                target_pose[child_idx],
+                freq,
+                zeta,
+                max_t,
+                dt,
+                bodies,
+            );
+        }
+
+        self.debug = KinesisDebugInfo {
+            state: Some(self.state),
+            com: sense.com,
+            com_vel: sense.com_vel,
+            capture_point: sense.capture_point,
+            support_center: sense.support_center,
+            left_grounded: sense.left_grounded,
+            right_grounded: sense.right_grounded,
+            predicted_impact: sense.predicted_impact,
+            grab_targets,
+        };
+    }
+
+    fn sense_environment(
+        &self,
+        bodies: &RigidBodySet,
+        colliders: &ColliderSet,
+        query_pipeline: &QueryPipeline,
+    ) -> EnvironmentSense {
+        let (com, com_vel) = self.rig.compute_com(bodies);
+
+        let pelvis_rb = bodies.get(self.rig.body(BoneId::Pelvis));
+        let (pelvis_pos, pelvis_rot) = pelvis_rb
+            .map(|rb| {
+                (
+                    na_vec_to_glam(rb.position().translation.vector),
+                    na_rot_to_glam(*rb.rotation()),
+                )
+            })
+            .unwrap_or((Vec3::new(0.0, 0.92, 0.0), Quat::IDENTITY));
+        let pelvis_up_dot = (pelvis_rot * Vec3::Y).y;
+
+        let exclude_self = |h: ColliderHandle, _c: &Collider| !self.rig.contains_collider(h);
+        let filter = QueryFilter::new()
+            .exclude_sensors()
+            .predicate(&exclude_self);
+
+        let check_foot_ground = |bone: BoneId| -> (Vec3, bool) {
+            let pos = bodies
+                .get(self.rig.body(bone))
+                .map(|rb| na_vec_to_glam(rb.position().translation.vector))
+                .unwrap_or(Vec3::ZERO);
+            let ray = Ray::new(point![pos.x, pos.y + 0.08, pos.z], vector![0.0, -1.0, 0.0]);
+            let hit = query_pipeline
+                .cast_ray_and_get_normal(bodies, colliders, &ray, 0.30, true, filter)
+                .is_some();
+            (pos, hit)
+        };
+
+        let (lf_pos, left_grounded) = check_foot_ground(BoneId::LeftFoot);
+        let (rf_pos, right_grounded) = check_foot_ground(BoneId::RightFoot);
+
+        let support_center = match (left_grounded, right_grounded) {
+            (true, false) => lf_pos,
+            (false, true) => rf_pos,
+            _ => (lf_pos + rf_pos) * 0.5,
+        };
+
+        // Ground distance & predicted landing spot under Pelvis (up to 25m)
+        let ray_dir_vec = (Vec3::new(0.0, -1.0, 0.0) + com_vel * 0.25).normalize_or_zero();
+        let pelvis_ray = Ray::new(
+            point![pelvis_pos.x, pelvis_pos.y, pelvis_pos.z],
+            glam_to_na_vec(ray_dir_vec),
+        );
+        let (pelvis_ground_dist, predicted_impact) = if let Some((_, hit)) = query_pipeline
+            .cast_ray_and_get_normal(bodies, colliders, &pelvis_ray, 25.0, true, filter)
+        {
+            let p = pelvis_pos + ray_dir_vec * hit.time_of_impact;
+            (hit.time_of_impact, Some(p))
+        } else {
+            (25.0, None)
+        };
+
+        // Inverted pendulum Capture Point: CP = COM_xz + v_xz * sqrt(h / g)
+        let h = (pelvis_pos.y - support_center.y).clamp(0.4, 1.3);
+        let omega_inv = (h / 9.81_f32).sqrt();
+        let capture_point = Vec3::new(
+            com.x + com_vel.x * omega_inv,
+            support_center.y,
+            com.z + com_vel.z * omega_inv,
+        );
+
+        EnvironmentSense {
+            com,
+            com_vel,
+            capture_point,
+            support_center,
+            left_grounded,
+            right_grounded,
+            pelvis_pos,
+            pelvis_rot,
+            pelvis_up_dot,
+            pelvis_ground_dist,
+            predicted_impact,
+        }
+    }
+
+    fn update_state_machine(
+        &mut self,
+        sense: &EnvironmentSense,
+        dt: f32,
+        joints: &mut ImpulseJointSet,
+    ) {
+        if self.config.preset == BehaviorPreset::Limp || self.config.muscle_strength <= 0.05 {
+            self.release_grabs(joints);
+            self.state = BehaviorState::Limp;
+            return;
+        }
+
+        if self.left_grab.is_some() || self.right_grab.is_some() {
+            self.state = BehaviorState::Grabbing;
+            return;
+        }
+
+        let any_foot = sense.left_grounded || sense.right_grounded;
+        let falling = !any_foot && (sense.pelvis_ground_dist > 1.25 || sense.com_vel.y < -2.3);
+
+        if falling {
+            self.state = BehaviorState::AirborneBrace;
+            self.ground_still_timer = 0.0;
+            return;
+        }
+
+        if self.state == BehaviorState::GettingUp {
+            self.get_up_timer += dt;
+            if sense.pelvis_up_dot > 0.78 && sense.pelvis_ground_dist > 0.70 && self.get_up_timer > 1.4 {
+                self.state = BehaviorState::BalancedStanding;
+            } else if self.get_up_timer > 3.2 {
+                // Retry or settle if blocked
+                self.state = BehaviorState::GroundedWrithe;
+                self.ground_still_timer = 0.0;
+            }
+            return;
+        }
+
+        if sense.pelvis_up_dot < 0.36 || (!any_foot && sense.pelvis_ground_dist < 0.45) {
+            self.state = BehaviorState::GroundedWrithe;
+            let speed = sense.com_vel.length();
+            if self.config.auto_get_up && speed < 0.65 {
+                self.ground_still_timer += dt;
+                if self.ground_still_timer >= self.config.get_up_delay {
+                    self.state = BehaviorState::GettingUp;
+                    self.get_up_timer = 0.0;
+                    self.ground_still_timer = 0.0;
+                }
+            } else {
+                self.ground_still_timer = 0.0;
+            }
+            return;
+        }
+
+        let cp_err = Vec3::new(
+            sense.capture_point.x - sense.support_center.x,
+            0.0,
+            sense.capture_point.z - sense.support_center.z,
+        )
+        .length();
+
+        if cp_err > self.config.step_threshold || self.config.drunk_sway_intensity > 0.35 {
+            self.state = BehaviorState::Staggering;
+        } else {
+            self.state = BehaviorState::BalancedStanding;
+        }
+    }
+
+    fn apply_balance_and_stepping(
+        &mut self,
+        sense: &EnvironmentSense,
+        pose: &mut [Quat; BoneId::COUNT],
+        dt: f32,
+        bodies: &mut RigidBodySet,
+    ) {
+        let ground_auth = match (sense.left_grounded, sense.right_grounded) {
+            (true, true) => 1.0,
+            (true, false) | (false, true) => 0.75,
+            (false, false) => 0.0,
+        } * self.config.balance_strength.clamp(0.0, 1.5);
+
+        // Drunk sway offset on Capture Point & target pitch/roll
+        let drunk = self.config.drunk_sway_intensity;
+        let sway_x = if drunk > 0.01 {
+            (self.time * 2.1).sin() * 0.22 * drunk + (self.time * 3.7).cos() * 0.10 * drunk
+        } else {
+            0.0
+        };
+        let sway_z = if drunk > 0.01 {
+            (self.time * 1.6).cos() * 0.18 * drunk
+        } else {
+            0.0
+        };
+
+        let yaw_rot = Quat::from_rotation_y(self.facing_yaw);
+        let cp_delta = Vec3::new(
+            sense.capture_point.x - sense.support_center.x + sway_x,
+            0.0,
+            sense.capture_point.z - sense.support_center.z + sway_z,
+        );
+        let local_cp = yaw_rot.conjugate() * cp_delta;
+
+        // Counter-lean torso subtly opposite velocity/drift to keep COM over support
+        let lean_pitch = (-local_cp.z * 0.20).clamp(-0.28, 0.28);
+        let lean_roll = (local_cp.x * 0.20).clamp(-0.28, 0.28);
+        let target_pelvis_rot = yaw_rot * Quat::from_euler(EulerRot::YXZ, 0.0, lean_pitch * 0.4, lean_roll * 0.4);
+        let target_chest_rot = yaw_rot * Quat::from_euler(EulerRot::YXZ, 0.0, lean_pitch * 0.6, lean_roll * 0.6);
+
+        apply_world_upright_torque(
+            self.rig.body(BoneId::Pelvis),
+            target_pelvis_rot,
+            20.0,
+            0.90,
+            480.0,
+            ground_auth,
+            dt,
+            bodies,
+        );
+        apply_world_upright_torque(
+            self.rig.body(BoneId::Chest),
+            target_chest_rot,
+            18.0,
+            0.90,
+            360.0,
+            ground_auth,
+            dt,
+            bodies,
+        );
+
+        // Horizontal & vertical leg-extension ground-reaction balance (active only while feet touch ground)
+        if ground_auth > 0.01 {
+            // Ankle pivot sits ~2.5cm behind foot box center
+            let stance_anchor = sense.support_center - yaw_rot * Vec3::new(0.0, 0.0, 0.025);
+            let com_err = Vec3::new(
+                stance_anchor.x - sense.com.x - sway_x * 0.6,
+                0.0,
+                stance_anchor.z - sense.com.z - sway_z * 0.6,
+            );
+            let vel_xz = Vec3::new(sense.com_vel.x, 0.0, sense.com_vel.z);
+            let stagger_damp = if self.state == BehaviorState::Staggering { 0.35 } else { 1.0 };
+            let mut restore_force = (com_err * 650.0 - vel_xz * 140.0) * ground_auth * stagger_damp;
+            let max_f = self.rig.total_mass * 9.81 * 0.45 * ground_auth;
+            if restore_force.length_squared() > max_f * max_f {
+                restore_force = restore_force.normalize_or_zero() * max_f;
+            }
+
+            // Anti-buckle vertical leg extension force (gravity feedforward + PD height keeper)
+            let target_pelvis_y = sense.support_center.y + 0.87;
+            let y_err = target_pelvis_y - sense.pelvis_pos.y;
+            let gravity_ff = self.rig.total_mass * 9.81 * 0.62;
+            let step_scale = if self.step.stepping { 0.85 } else { 1.0 };
+            let leg_ext_y = if y_err > -0.06 && sense.pelvis_up_dot > 0.55 {
+                ((gravity_ff + y_err * 3200.0 - sense.com_vel.y * 260.0) * ground_auth * step_scale)
+                    .clamp(-150.0, 1250.0)
+            } else {
+                0.0
+            };
+
+            if let Some(pelvis) = bodies.get_mut(self.rig.body(BoneId::Pelvis)) {
+                pelvis.apply_impulse(
+                    glam_to_na_vec(Vec3::new(restore_force.x * 0.55, leg_ext_y * 0.65, restore_force.z * 0.55) * dt),
+                    true,
+                );
+            }
+            if let Some(chest) = bodies.get_mut(self.rig.body(BoneId::Chest)) {
+                chest.apply_impulse(
+                    glam_to_na_vec(Vec3::new(restore_force.x * 0.45, leg_ext_y * 0.35, restore_force.z * 0.45) * dt),
+                    true,
+                );
+            }
+        }
+
+        // Procedural Recovery Stepping (Stagger gait)
+        let cp_dist = Vec3::new(local_cp.x, 0.0, local_cp.z).length();
+        if !self.step.stepping && cp_dist > self.config.step_threshold {
+            self.step.stepping = true;
+            self.step.phase = 0.0;
+            self.step.step_dir_local = Vec3::new(local_cp.x, 0.0, local_cp.z).normalize_or_zero();
+            self.step.active_side = if self.step.active_side == StepSide::Left {
+                StepSide::Right
+            } else {
+                StepSide::Left
+            };
+        }
+
+        if self.step.stepping {
+            let step_speed = if drunk > 0.3 { 2.4 } else { 3.3 };
+            self.step.phase += dt * step_speed;
+            let p = self.step.phase.clamp(0.0, 1.0);
+            let lift = (p * std::f32::consts::PI).sin();
+            let stride_z = (self.step.step_dir_local.z * 0.75 * p).clamp(-0.65, 0.75);
+            let stride_x = (self.step.step_dir_local.x * 0.55 * p).clamp(-0.45, 0.45);
+
+            let (swing_thigh, swing_shin, stance_thigh) = match self.step.active_side {
+                StepSide::Left => (BoneId::LeftThigh, BoneId::LeftShin, BoneId::RightThigh),
+                StepSide::Right => (BoneId::RightThigh, BoneId::RightShin, BoneId::LeftThigh),
+            };
+
+            pose[swing_thigh as usize] =
+                Quat::from_euler(EulerRot::YXZ, 0.0, -stride_z - 0.55 * lift, stride_x);
+            pose[swing_shin as usize] = Quat::from_rotation_x(1.05 * lift + 0.15);
+            pose[stance_thigh as usize] = Quat::from_rotation_x(0.18 * p);
+
+            // Counter-swing arms naturally while stumbling
+            let arm_swing = 0.45 * lift;
+            if self.step.active_side == StepSide::Left {
+                pose[BoneId::RightUpperArm as usize] =
+                    pose[BoneId::RightUpperArm as usize] * Quat::from_rotation_y(arm_swing);
+                pose[BoneId::LeftUpperArm as usize] =
+                    pose[BoneId::LeftUpperArm as usize] * Quat::from_rotation_y(arm_swing);
+            } else {
+                pose[BoneId::LeftUpperArm as usize] =
+                    pose[BoneId::LeftUpperArm as usize] * Quat::from_rotation_y(-arm_swing);
+                pose[BoneId::RightUpperArm as usize] =
+                    pose[BoneId::RightUpperArm as usize] * Quat::from_rotation_y(-arm_swing);
+            }
+
+            if self.step.phase >= 1.0 {
+                self.step.stepping = false;
+            }
+        }
+    }
+
+    fn apply_airborne_brace(&self, sense: &EnvironmentSense, pose: &mut [Quat; BoneId::COUNT]) {
+        // Tuck head slightly to protect skull
+        pose[BoneId::Head as usize] = Quat::from_rotation_x(0.45);
+        pose[BoneId::Spine as usize] = Quat::from_rotation_x(0.25);
+
+        // Windmill legs slightly in air
+        let wm = (self.time * 9.0).sin() * 0.45;
+        pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-0.45 + wm);
+        pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(0.85);
+        pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-0.45 - wm);
+        pose[BoneId::RightShin as usize] = Quat::from_rotation_x(0.85);
+
+        // Reach arms toward predicted ground impact point (Brace for Impact!)
+        if let Some(impact) = sense.predicted_impact {
+            let chest_inv = sense.pelvis_rot.conjugate();
+            let l_target = impact + Vec3::new(-0.28, 0.12, 0.15);
+            let r_target = impact + Vec3::new(0.28, 0.12, 0.15);
+            let (lu, lf) = solve_two_bone_arm_ik(
+                sense.pelvis_pos + Vec3::new(-0.18, 0.45, 0.0),
+                l_target,
+                0.26,
+                0.24,
+                Vec3::NEG_X,
+                Vec3::Y,
+            );
+            let (ru, rf) = solve_two_bone_arm_ik(
+                sense.pelvis_pos + Vec3::new(0.18, 0.45, 0.0),
+                r_target,
+                0.26,
+                0.24,
+                Vec3::X,
+                Vec3::Y,
+            );
+            pose[BoneId::LeftUpperArm as usize] = chest_inv * lu;
+            pose[BoneId::LeftForearm as usize] = lu.conjugate() * lf;
+            pose[BoneId::RightUpperArm as usize] = chest_inv * ru;
+            pose[BoneId::RightForearm as usize] = ru.conjugate() * rf;
+        } else {
+            // High fall windmill arms
+            let aw = (self.time * 11.0).sin() * 0.7;
+            pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, aw, 0.0, -0.35);
+            pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, -aw, 0.0, 0.35);
+            pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(0.65);
+            pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-0.65);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_grab_reflex(
+        &mut self,
+        sense: &EnvironmentSense,
+        pose: &mut [Quat; BoneId::COUNT],
+        dt: f32,
+        bodies: &mut RigidBodySet,
+        colliders: &ColliderSet,
+        joints: &mut ImpulseJointSet,
+        query_pipeline: &QueryPipeline,
+    ) -> [Option<Vec3>; 2] {
+        let mut out_targets = [None, None];
+        let exclude_self = |h: ColliderHandle, _c: &Collider| !self.rig.contains_collider(h);
+        let filter = QueryFilter::new()
+            .exclude_sensors()
+            .predicate(&exclude_self);
+
+        let chest_rot = bodies
+            .get(self.rig.body(BoneId::Chest))
+            .map(|rb| na_rot_to_glam(*rb.rotation()))
+            .unwrap_or(sense.pelvis_rot);
+
+        let mut process_hand = |hand_bone: BoneId,
+                                upper_bone: BoneId,
+                                lower_bone: BoneId,
+                                rest_dir: Vec3,
+                                grab_slot: &mut Option<GrabConstraint>,
+                                target_out: &mut Option<Vec3>| {
+            if let Some(g) = grab_slot.as_mut() {
+                g.held_secs += dt;
+                *target_out = Some(g.target_point);
+                if g.held_secs > self.config.grab_max_hold_secs {
+                    joints.remove(g.joint_handle, true);
+                    *grab_slot = None;
+                }
+                return;
+            }
+            if self.grab_cooldown > 0.0 {
+                return;
+            }
+
+            let hand_pos = bodies
+                .get(self.rig.body(hand_bone))
+                .map(|rb| na_vec_to_glam(rb.position().translation.vector))
+                .unwrap_or(sense.pelvis_pos);
+
+            let sphere = Ball::new(self.config.grab_radius);
+            let mut best: Option<(ColliderHandle, RigidBodyHandle, Vec3, f32)> = None;
+
+            query_pipeline.intersections_with_shape(
+                bodies,
+                colliders,
+                &Isometry::translation(hand_pos.x, hand_pos.y, hand_pos.z),
+                &sphere,
+                filter,
+                |col_handle| {
+                    if let Some(co) = colliders.get(col_handle) {
+                        if let Some(parent_rb) = co.parent() {
+                            let proj = co.shape().project_point(
+                                co.position(),
+                                &point![hand_pos.x, hand_pos.y, hand_pos.z],
+                                true,
+                            );
+                            let p = na_point_to_glam(proj.point);
+                            // Ignore flat floor beneath feet; look for rails/ledges/props above ankle height
+                            if p.y > sense.support_center.y + 0.35 {
+                                let d = p.distance(hand_pos);
+                                if best.as_ref().map_or(true, |b| d < b.3) {
+                                    best = Some((col_handle, parent_rb, p, d));
+                                }
+                            }
+                        }
+                    }
+                    true
+                },
+            );
+
+            if let Some((_, target_rb, target_pt, dist)) = best {
+                *target_out = Some(target_pt);
+                let shoulder_pos = bodies
+                    .get(self.rig.body(upper_bone))
+                    .map(|rb| na_vec_to_glam(rb.position().translation.vector))
+                    .unwrap_or(sense.pelvis_pos);
+
+                let (u_rot, l_rot) =
+                    solve_two_bone_arm_ik(shoulder_pos, target_pt, 0.26, 0.24, rest_dir, Vec3::Y);
+                pose[upper_bone as usize] = chest_rot.conjugate() * u_rot;
+                pose[lower_bone as usize] = u_rot.conjugate() * l_rot;
+
+                if dist < 0.24 {
+                    if let Some(tb) = bodies.get(target_rb) {
+                        let local_anchor_target =
+                            tb.position().inverse_transform_point(&point![target_pt.x, target_pt.y, target_pt.z]);
+                        let mut j = GenericJoint::new(JointAxesMask::LOCKED_SPHERICAL_AXES);
+                        j.set_contacts_enabled(false);
+                        j.set_local_anchor1(point![0.0, 0.0, 0.0]);
+                        j.set_local_anchor2(local_anchor_target);
+                        let jh = joints.insert(self.rig.body(hand_bone), target_rb, j, true);
+                        *grab_slot = Some(GrabConstraint {
+                            joint_handle: jh,
+                            target_point: target_pt,
+                            held_secs: 0.0,
+                        });
+                    }
+                }
+            }
+        };
+
+        process_hand(
+            BoneId::LeftHand,
+            BoneId::LeftUpperArm,
+            BoneId::LeftForearm,
+            Vec3::NEG_X,
+            &mut self.left_grab,
+            &mut out_targets[0],
+        );
+        process_hand(
+            BoneId::RightHand,
+            BoneId::RightUpperArm,
+            BoneId::RightForearm,
+            Vec3::X,
+            &mut self.right_grab,
+            &mut out_targets[1],
+        );
+
+        out_targets
+    }
+
+    fn apply_curl_and_writhe(&self, sense: &EnvironmentSense, pose: &mut [Quat; BoneId::COUNT]) {
+        let speed = sense.com_vel.length();
+        let curl = (speed / 3.0).clamp(0.25, 1.0);
+        let writhe = (self.time * 4.5).sin() * 0.25 * (1.0 - curl * 0.5);
+
+        pose[BoneId::Spine as usize] = Quat::from_euler(EulerRot::YXZ, writhe, 0.55 * curl, 0.0);
+        pose[BoneId::Chest as usize] = Quat::from_rotation_x(0.45 * curl);
+        pose[BoneId::Head as usize] = Quat::from_rotation_x(0.55 * curl);
+
+        // Tuck arms across chest/head to protect skull while tumbling
+        pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 0.85, 0.0, 0.85);
+        pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(1.75);
+        pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, -0.85, 0.0, -0.85);
+        pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-1.75);
+
+        pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-0.85 * curl + writhe);
+        pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(1.35 * curl);
+        pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-0.85 * curl - writhe);
+        pose[BoneId::RightShin as usize] = Quat::from_rotation_x(1.35 * curl);
+    }
+
+    fn apply_procedural_get_up(
+        &mut self,
+        sense: &EnvironmentSense,
+        pose: &mut [Quat; BoneId::COUNT],
+        dt: f32,
+        bodies: &mut RigidBodySet,
+    ) {
+        let t = self.get_up_timer;
+        let yaw_rot = Quat::from_rotation_y(self.facing_yaw);
+
+        if t < 0.7 {
+            // Phase 1: push chest upright / roll out of lying
+            pose[BoneId::Spine as usize] = Quat::from_rotation_x(0.35);
+            pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 0.8, 0.0, 0.6);
+            pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, -0.8, 0.0, -0.6);
+            pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-1.1);
+            pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(1.8);
+            pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-1.1);
+            pose[BoneId::RightShin as usize] = Quat::from_rotation_x(1.8);
+
+            apply_world_upright_torque(
+                self.rig.body(BoneId::Chest),
+                yaw_rot,
+                16.0,
+                0.90,
+                280.0,
+                0.75,
+                dt,
+                bodies,
+            );
+        } else {
+            // Phase 2: extend legs and pull Pelvis up into standing height
+            let extend = ((t - 0.7) / 0.8).clamp(0.0, 1.0);
+            pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-0.9 * (1.0 - extend));
+            pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(1.6 * (1.0 - extend) + 0.1);
+            pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-0.9 * (1.0 - extend));
+            pose[BoneId::RightShin as usize] = Quat::from_rotation_x(1.6 * (1.0 - extend) + 0.1);
+
+            apply_world_upright_torque(
+                self.rig.body(BoneId::Pelvis),
+                yaw_rot,
+                18.0,
+                0.90,
+                360.0,
+                1.0,
+                dt,
+                bodies,
+            );
+            apply_world_upright_torque(
+                self.rig.body(BoneId::Chest),
+                yaw_rot,
+                16.0,
+                0.90,
+                280.0,
+                1.0,
+                dt,
+                bodies,
+            );
+
+            // Push up with ground-reaction assist if feet/knees are on ground
+            if sense.pelvis_ground_dist < 0.88 {
+                let lift_force = (0.92 - sense.pelvis_ground_dist).max(0.0) * 1400.0;
+                if let Some(p) = bodies.get_mut(self.rig.body(BoneId::Pelvis)) {
+                    p.apply_impulse(vector![0.0, lift_force * dt, 0.0], true);
+                }
+            }
+        }
+    }
+
+    fn apply_hit_reaction_overlays(
+        &self,
+        sense: &EnvironmentSense,
+        pose: &mut [Quat; BoneId::COUNT],
+        bodies: &RigidBodySet,
+    ) {
+        let chest_rot = bodies
+            .get(self.rig.body(BoneId::Chest))
+            .map(|rb| na_rot_to_glam(*rb.rotation()))
+            .unwrap_or(sense.pelvis_rot);
+
+        for hr in &self.hit_reactions {
+            let fade = (hr.remaining_secs / 0.85).clamp(0.0, 1.0) * hr.intensity;
+            let local_dir = sense.pelvis_rot.conjugate() * hr.world_dir;
+
+            // Torso arches away from bullet impact
+            let arch = Quat::from_euler(
+                EulerRot::YXZ,
+                (-local_dir.x * 0.45 * fade).clamp(-0.5, 0.5),
+                (-local_dir.z * 0.55 * fade).clamp(-0.6, 0.6),
+                (local_dir.x * 0.35 * fade).clamp(-0.4, 0.4),
+            );
+            pose[BoneId::Spine as usize] = pose[BoneId::Spine as usize] * arch;
+            pose[BoneId::Chest as usize] = pose[BoneId::Chest as usize] * arch;
+
+            // Clutch toward torso/arm wounds with opposite or nearest hand
+            if matches!(hr.bone, BoneId::Chest | BoneId::Spine | BoneId::LeftUpperArm) {
+                if let Some(hit_rb) = bodies.get(self.rig.body(hr.bone)) {
+                    let hit_pt = na_vec_to_glam(hit_rb.position().translation.vector) + hr.hit_local_offset;
+                    let shoulder = bodies
+                        .get(self.rig.body(BoneId::RightUpperArm))
+                        .map(|rb| na_vec_to_glam(rb.position().translation.vector))
+                        .unwrap_or(sense.pelvis_pos);
+                    let (ru, rf) =
+                        solve_two_bone_arm_ik(shoulder, hit_pt, 0.26, 0.24, Vec3::X, Vec3::Z);
+                    let target_ru = chest_rot.conjugate() * ru;
+                    let target_rf = ru.conjugate() * rf;
+                    pose[BoneId::RightUpperArm as usize] =
+                        pose[BoneId::RightUpperArm as usize].slerp(target_ru, 0.7 * fade);
+                    pose[BoneId::RightForearm as usize] =
+                        pose[BoneId::RightForearm as usize].slerp(target_rf, 0.7 * fade);
+                }
+            }
+        }
+    }
+}
+
+/// Default natural standing joint-local rotations relative to parent rest frames.
+pub fn default_standing_local_pose() -> [Quat; BoneId::COUNT] {
+    let mut pose = [Quat::IDENTITY; BoneId::COUNT];
+    // Arms hang naturally at sides (~70 deg down from horizontal T-pose)
+    pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 0.08, 0.0, 1.22);
+    pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(0.28);
+    pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, -0.08, 0.0, -1.22);
+    pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-0.28);
+
+    // Slight natural knee & hip flex for responsive balance
+    pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-0.08);
+    pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(0.16);
+    pose[BoneId::LeftFoot as usize] = Quat::from_rotation_x(-0.08);
+    pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-0.08);
+    pose[BoneId::RightShin as usize] = Quat::from_rotation_x(0.16);
+    pose[BoneId::RightFoot as usize] = Quat::from_rotation_x(-0.08);
+    pose
+}

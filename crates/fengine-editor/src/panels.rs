@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use egui::{Color32, RichText, Ui};
 use fengine_audio::AudioEngine;
 use fengine_core::{clear_engine_logs, snapshot_engine_logs};
-use fengine_math::Transform;
+use fengine_math::{Transform, Vec3};
+use fengine_scene::kinesis::{BehaviorPreset, BoneId, KinesisConfig};
 use fengine_scene::{
     LightComponent, LightKind, MaterialData, MeshKind, MeshRendererComponent, Node, NodeId,
-    PhysicsBodyType, PhysicsComponent, SceneWorld, ScriptComponent,
+    PhysicsBodyType, PhysicsComponent, RagdollComponent, SceneWorld, ScriptComponent,
 };
 use fengine_vfs::{AssetEntry, AssetKind, VfsManager};
 
@@ -316,6 +317,7 @@ pub fn show_inspector(
     world: &mut SceneWorld,
     selected: &mut Option<NodeId>,
     commands: &mut CommandStack,
+    is_playing: bool,
 ) {
     let Some(node_id) = *selected else {
         ui.centered_and_justified(|ui| {
@@ -597,6 +599,103 @@ pub fn show_inspector(
             }
         }
 
+        // Active Ragdoll Component (Kinesis)
+        if let Some(rag) = node.ragdoll.take() {
+            let mut edited = rag.clone();
+            let mut remove = false;
+            ui.collapsing("Kinesis Active Ragdoll", |ui| {
+                if let Some(ch) = world.ragdolls.get(&node_id) {
+                    ui.horizontal(|ui| {
+                        ui.label("Live State:");
+                        ui.label(
+                            RichText::new(ch.state.label())
+                                .strong()
+                                .color(Color32::from_rgb(130, 225, 255)),
+                        );
+                    });
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label("Preset:");
+                    egui::ComboBox::from_id_salt("ragdoll_preset_cb")
+                        .selected_text(format!("{:?}", edited.preset))
+                        .show_ui(ui, |ui| {
+                            for p in [
+                                BehaviorPreset::Normal,
+                                BehaviorPreset::Drunk,
+                                BehaviorPreset::Aggressive,
+                                BehaviorPreset::Injured,
+                                BehaviorPreset::Limp,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut edited.preset, p, format!("{p:?}"))
+                                    .clicked()
+                                {
+                                    let mut cfg = KinesisConfig::default();
+                                    cfg.apply_preset(p);
+                                    edited.muscle_strength = cfg.muscle_strength;
+                                    edited.balance_strength = cfg.balance_strength;
+                                }
+                            }
+                        });
+                });
+
+                ui.add(egui::Slider::new(&mut edited.muscle_strength, 0.0..=2.0).text("Muscle Strength"));
+                ui.add(egui::Slider::new(&mut edited.balance_strength, 0.0..=2.0).text("Balance Strength"));
+                ui.checkbox(&mut edited.grab_enabled, "Grab & Hang Reflex");
+                ui.checkbox(&mut edited.auto_get_up, "Procedural Auto Get-Up");
+
+                if is_playing {
+                    ui.separator();
+                    ui.label(RichText::new("Play Mode Actions (or LMB viewport to shoot):").small());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Push / Shove").clicked() {
+                            world.shove_ragdoll(Some(node_id), Vec3::new(0.4, 0.0, 1.0), 120.0);
+                        }
+                        if ui.button("Car Hit!").clicked() {
+                            world.car_hit_ragdoll(Some(node_id), Vec3::new(0.0, 0.0, 1.0), 18.0);
+                        }
+                        if ui.button("Shoot Left Knee").clicked() {
+                            world.hit_ragdoll_bone(
+                                Some(node_id),
+                                BoneId::LeftShin,
+                                Vec3::new(0.0, 0.0, 48.0),
+                                None,
+                            );
+                        }
+                        if ui.button("Force Get-Up").clicked() {
+                            world.force_ragdoll_get_up(Some(node_id));
+                        }
+                        if ui.button("Release Grabs").clicked() {
+                            world.release_ragdoll_grabs(Some(node_id));
+                        }
+                    });
+                }
+
+                ui.separator();
+                if ui.button("Remove Active Ragdoll").clicked() {
+                    remove = true;
+                }
+            });
+
+            if remove {
+                commands.push_and_execute(
+                    EditorCommand::SetRagdoll {
+                        node: node_id,
+                        old: Some(rag),
+                        new: None,
+                    },
+                    world,
+                    selected,
+                );
+            } else if edited != rag {
+                if let Some(n) = world.nodes.get_mut(node_id) {
+                    n.ragdoll = Some(edited);
+                }
+                world.sync_ragdoll_config_from_node(node_id);
+            }
+        }
+
         ui.separator();
         ui.menu_button("+ Add Component", |ui| {
             if world.nodes.get(node_id).is_some_and(|n| n.mesh_renderer.is_none())
@@ -654,6 +753,20 @@ pub fn show_inspector(
                         new: Some(ScriptComponent {
                             path: String::new(),
                         }),
+                    },
+                    world,
+                    selected,
+                );
+                ui.close();
+            }
+            if world.nodes.get(node_id).is_some_and(|n| n.ragdoll.is_none())
+                && ui.button("Kinesis Active Ragdoll").clicked()
+            {
+                commands.push_and_execute(
+                    EditorCommand::SetRagdoll {
+                        node: node_id,
+                        old: None,
+                        new: Some(RagdollComponent::default()),
                     },
                     world,
                     selected,

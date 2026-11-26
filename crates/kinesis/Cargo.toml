@@ -1,0 +1,11 @@
+[package]
+name = "kinesis"
+version.workspace = true
+edition.workspace = true
+description = "Real-time procedural active ragdoll and neuromuscular character physics for Rapier3D"
+
+[dependencies]
+glam = { workspace = true }
+rapier3d = { workspace = true }
+serde = { workspace = true }
+log = { workspace = true }

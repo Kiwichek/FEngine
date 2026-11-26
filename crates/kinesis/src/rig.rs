@@ -1,0 +1,561 @@
+use glam::{Mat4, Quat, Vec3};
+use rapier3d::na;
+use rapier3d::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// All 16 anatomical rigid-body bones in the `kinesis` humanoid rig (connected by 15 joints).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(usize)]
+pub enum BoneId {
+    Pelvis = 0,
+    Spine = 1,
+    Chest = 2,
+    Head = 3,
+    LeftUpperArm = 4,
+    LeftForearm = 5,
+    LeftHand = 6,
+    RightUpperArm = 7,
+    RightForearm = 8,
+    RightHand = 9,
+    LeftThigh = 10,
+    LeftShin = 11,
+    LeftFoot = 12,
+    RightThigh = 13,
+    RightShin = 14,
+    RightFoot = 15,
+}
+
+impl BoneId {
+    pub const COUNT: usize = 16;
+
+    pub const ALL: [BoneId; Self::COUNT] = [
+        Self::Pelvis,
+        Self::Spine,
+        Self::Chest,
+        Self::Head,
+        Self::LeftUpperArm,
+        Self::LeftForearm,
+        Self::LeftHand,
+        Self::RightUpperArm,
+        Self::RightForearm,
+        Self::RightHand,
+        Self::LeftThigh,
+        Self::LeftShin,
+        Self::LeftFoot,
+        Self::RightThigh,
+        Self::RightShin,
+        Self::RightFoot,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pelvis => "Pelvis",
+            Self::Spine => "Spine",
+            Self::Chest => "Chest",
+            Self::Head => "Head",
+            Self::LeftUpperArm => "LeftUpperArm",
+            Self::LeftForearm => "LeftForearm",
+            Self::LeftHand => "LeftHand",
+            Self::RightUpperArm => "RightUpperArm",
+            Self::RightForearm => "RightForearm",
+            Self::RightHand => "RightHand",
+            Self::LeftThigh => "LeftThigh",
+            Self::LeftShin => "LeftShin",
+            Self::LeftFoot => "LeftFoot",
+            Self::RightThigh => "RightThigh",
+            Self::RightShin => "RightShin",
+            Self::RightFoot => "RightFoot",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.name().eq_ignore_ascii_case(s))
+    }
+
+    pub fn parent(self) -> Option<Self> {
+        match self {
+            Self::Pelvis => None,
+            Self::Spine => Some(Self::Pelvis),
+            Self::Chest => Some(Self::Spine),
+            Self::Head => Some(Self::Chest),
+            Self::LeftUpperArm => Some(Self::Chest),
+            Self::LeftForearm => Some(Self::LeftUpperArm),
+            Self::LeftHand => Some(Self::LeftForearm),
+            Self::RightUpperArm => Some(Self::Chest),
+            Self::RightForearm => Some(Self::RightUpperArm),
+            Self::RightHand => Some(Self::RightForearm),
+            Self::LeftThigh => Some(Self::Pelvis),
+            Self::LeftShin => Some(Self::LeftThigh),
+            Self::LeftFoot => Some(Self::LeftShin),
+            Self::RightThigh => Some(Self::Pelvis),
+            Self::RightShin => Some(Self::RightThigh),
+            Self::RightFoot => Some(Self::RightShin),
+        }
+    }
+
+    pub fn is_leg(self) -> bool {
+        matches!(
+            self,
+            Self::LeftThigh
+                | Self::LeftShin
+                | Self::LeftFoot
+                | Self::RightThigh
+                | Self::RightShin
+                | Self::RightFoot
+        )
+    }
+
+    pub fn is_arm(self) -> bool {
+        matches!(
+            self,
+            Self::LeftUpperArm
+                | Self::LeftForearm
+                | Self::LeftHand
+                | Self::RightUpperArm
+                | Self::RightForearm
+                | Self::RightHand
+        )
+    }
+}
+
+/// Visual/physical shape metadata for a bone (useful for rendering in engines/editors).
+#[derive(Debug, Clone, Copy)]
+pub struct BoneShapeSpec {
+    pub half_extents: Vec3,
+    pub mass: f32,
+    pub color: [f32; 4],
+}
+
+/// World-space transform & size of a single bone for rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct BoneTransform {
+    pub bone: BoneId,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub half_extents: Vec3,
+    pub color: [f32; 4],
+}
+
+impl BoneTransform {
+    pub fn model_matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.half_extents * 2.0, self.rotation, self.position)
+    }
+}
+
+/// A single active anatomical joint connecting `parent -> child`.
+#[derive(Debug, Clone)]
+pub struct BoneJoint {
+    pub parent: BoneId,
+    pub child: BoneId,
+    pub handle: ImpulseJointHandle,
+    pub stiffness_scale: f32,
+    pub max_torque: f32,
+}
+
+/// Complete spawned physics skeleton in Rapier3D.
+pub struct HumanoidRig {
+    pub bodies: [RigidBodyHandle; BoneId::COUNT],
+    pub colliders: [ColliderHandle; BoneId::COUNT],
+    pub joints: Vec<BoneJoint>,
+    pub specs: [BoneShapeSpec; BoneId::COUNT],
+    pub total_mass: f32,
+}
+
+impl HumanoidRig {
+    pub fn body(&self, bone: BoneId) -> RigidBodyHandle {
+        self.bodies[bone as usize]
+    }
+
+    pub fn collider(&self, bone: BoneId) -> ColliderHandle {
+        self.colliders[bone as usize]
+    }
+
+    pub fn contains_collider(&self, handle: ColliderHandle) -> bool {
+        self.colliders.contains(&handle)
+    }
+
+    pub fn bone_for_collider(&self, handle: ColliderHandle) -> Option<BoneId> {
+        self.colliders
+            .iter()
+            .position(|&c| c == handle)
+            .map(|i| BoneId::ALL[i])
+    }
+
+    pub fn bone_for_body(&self, handle: RigidBodyHandle) -> Option<BoneId> {
+        self.bodies
+            .iter()
+            .position(|&b| b == handle)
+            .map(|i| BoneId::ALL[i])
+    }
+
+    /// Computes full-body Center of Mass and COM Linear Velocity across all 16 limbs.
+    pub fn compute_com(&self, bodies: &RigidBodySet) -> (Vec3, Vec3) {
+        let mut weighted_pos = Vec3::ZERO;
+        let mut weighted_vel = Vec3::ZERO;
+        let mut mass_sum = 0.0f32;
+
+        for &bone in &BoneId::ALL {
+            if let Some(rb) = bodies.get(self.body(bone)) {
+                let m = rb.mass().max(0.01);
+                let p = na_vec_to_glam(rb.position().translation.vector);
+                let v = na_vec_to_glam(*rb.linvel());
+                weighted_pos += p * m;
+                weighted_vel += v * m;
+                mass_sum += m;
+            }
+        }
+
+        if mass_sum > 0.0 {
+            (weighted_pos / mass_sum, weighted_vel / mass_sum)
+        } else {
+            (Vec3::ZERO, Vec3::ZERO)
+        }
+    }
+
+    /// Exports world transforms for all 16 bones (for rendering or skinning).
+    pub fn bone_transforms(&self, bodies: &RigidBodySet) -> [BoneTransform; BoneId::COUNT] {
+        let mut out = [BoneTransform {
+            bone: BoneId::Pelvis,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            half_extents: Vec3::splat(0.1),
+            color: [0.8, 0.8, 0.8, 1.0],
+        }; BoneId::COUNT];
+
+        for &bone in &BoneId::ALL {
+            let idx = bone as usize;
+            let spec = self.specs[idx];
+            if let Some(rb) = bodies.get(self.bodies[idx]) {
+                let iso = rb.position();
+                out[idx] = BoneTransform {
+                    bone,
+                    position: na_vec_to_glam(iso.translation.vector),
+                    rotation: na_rot_to_glam(*rb.rotation()),
+                    half_extents: spec.half_extents,
+                    color: spec.color,
+                };
+            }
+        }
+        out
+    }
+
+    /// Removes all rigid bodies, colliders, and joints belonging to this character.
+    pub fn despawn(
+        &self,
+        bodies: &mut RigidBodySet,
+        islands: &mut IslandManager,
+        colliders: &mut ColliderSet,
+        impulse_joints: &mut ImpulseJointSet,
+        multibody_joints: &mut MultibodyJointSet,
+    ) {
+        for j in &self.joints {
+            impulse_joints.remove(j.handle, true);
+        }
+        for &rb in &self.bodies {
+            bodies.remove(rb, islands, colliders, impulse_joints, multibody_joints, true);
+        }
+    }
+}
+
+pub fn glam_to_na_vec(v: Vec3) -> Vector<Real> {
+    vector![v.x, v.y, v.z]
+}
+
+pub fn na_vec_to_glam(v: Vector<Real>) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+pub fn na_point_to_glam(p: Point<Real>) -> Vec3 {
+    Vec3::new(p.x, p.y, p.z)
+}
+
+pub fn glam_to_na_rot(q: Quat) -> Rotation<Real> {
+    let q = q.normalize();
+    Rotation::from_quaternion(na::Quaternion::new(q.w, q.x, q.y, q.z))
+}
+
+pub fn na_rot_to_glam(r: Rotation<Real>) -> Quat {
+    let q = r.into_inner();
+    Quat::from_xyzw(q.i, q.j, q.k, q.w).normalize()
+}
+
+pub fn glam_to_iso(pos: Vec3, rot: Quat) -> Isometry<Real> {
+    Isometry::from_parts(na::Translation3::new(pos.x, pos.y, pos.z), glam_to_na_rot(rot))
+}
+
+/// Spawns a 1.78m tall 16-bone / 15-joint anatomical humanoid at `feet_origin` facing `+Z` rotated by `yaw_rad`.
+pub fn spawn_humanoid_rig(
+    feet_origin: Vec3,
+    yaw_rad: f32,
+    bodies: &mut RigidBodySet,
+    colliders: &mut ColliderSet,
+    joints: &mut ImpulseJointSet,
+) -> HumanoidRig {
+    let yaw_rot = Quat::from_rotation_y(yaw_rad);
+    let to_world = |local_pos: Vec3| -> Vec3 { feet_origin + yaw_rot * local_pos };
+
+    // Rest-pose local bone centers (feet resting cleanly at y = 0, facing +Z)
+    let rest_centers: [Vec3; BoneId::COUNT] = [
+        Vec3::new(0.0, 0.92, 0.0),    // Pelvis
+        Vec3::new(0.0, 1.11, 0.0),    // Spine
+        Vec3::new(0.0, 1.33, 0.0),    // Chest
+        Vec3::new(0.0, 1.62, 0.0),    // Head
+        Vec3::new(-0.32, 1.40, 0.0),  // LeftUpperArm
+        Vec3::new(-0.58, 1.40, 0.0),  // LeftForearm
+        Vec3::new(-0.78, 1.40, 0.0),  // LeftHand
+        Vec3::new(0.32, 1.40, 0.0),   // RightUpperArm
+        Vec3::new(0.58, 1.40, 0.0),   // RightForearm
+        Vec3::new(0.78, 1.40, 0.0),   // RightHand
+        Vec3::new(-0.10, 0.66, 0.0),  // LeftThigh
+        Vec3::new(-0.10, 0.28, 0.0),  // LeftShin
+        Vec3::new(-0.10, 0.045, 0.04),// LeftFoot
+        Vec3::new(0.10, 0.66, 0.0),   // RightThigh
+        Vec3::new(0.10, 0.28, 0.0),   // RightShin
+        Vec3::new(0.10, 0.045, 0.04), // RightFoot
+    ];
+
+    let specs: [BoneShapeSpec; BoneId::COUNT] = [
+        BoneShapeSpec { half_extents: Vec3::new(0.13, 0.08, 0.09), mass: 14.0, color: [0.22, 0.28, 0.42, 1.0] }, // Pelvis
+        BoneShapeSpec { half_extents: Vec3::new(0.12, 0.09, 0.08), mass: 11.0, color: [0.26, 0.42, 0.62, 1.0] }, // Spine
+        BoneShapeSpec { half_extents: Vec3::new(0.15, 0.12, 0.10), mass: 16.0, color: [0.24, 0.48, 0.72, 1.0] }, // Chest
+        BoneShapeSpec { half_extents: Vec3::new(0.095, 0.11, 0.10), mass: 5.0,  color: [0.88, 0.74, 0.64, 1.0] }, // Head
+        BoneShapeSpec { half_extents: Vec3::new(0.13, 0.045, 0.045), mass: 2.3, color: [0.24, 0.48, 0.72, 1.0] }, // L UpperArm
+        BoneShapeSpec { half_extents: Vec3::new(0.12, 0.038, 0.038), mass: 1.5, color: [0.86, 0.72, 0.62, 1.0] }, // L Forearm
+        BoneShapeSpec { half_extents: Vec3::new(0.06, 0.035, 0.045), mass: 0.6, color: [0.88, 0.74, 0.64, 1.0] }, // L Hand
+        BoneShapeSpec { half_extents: Vec3::new(0.13, 0.045, 0.045), mass: 2.3, color: [0.24, 0.48, 0.72, 1.0] }, // R UpperArm
+        BoneShapeSpec { half_extents: Vec3::new(0.12, 0.038, 0.038), mass: 1.5, color: [0.86, 0.72, 0.62, 1.0] }, // R Forearm
+        BoneShapeSpec { half_extents: Vec3::new(0.06, 0.035, 0.045), mass: 0.6, color: [0.88, 0.74, 0.64, 1.0] }, // R Hand
+        BoneShapeSpec { half_extents: Vec3::new(0.065, 0.18, 0.065), mass: 7.5, color: [0.20, 0.24, 0.34, 1.0] }, // L Thigh
+        BoneShapeSpec { half_extents: Vec3::new(0.052, 0.18, 0.052), mass: 4.2, color: [0.20, 0.24, 0.34, 1.0] }, // L Shin
+        BoneShapeSpec { half_extents: Vec3::new(0.052, 0.042, 0.11), mass: 1.3, color: [0.14, 0.14, 0.16, 1.0] }, // L Foot
+        BoneShapeSpec { half_extents: Vec3::new(0.065, 0.18, 0.065), mass: 7.5, color: [0.20, 0.24, 0.34, 1.0] }, // R Thigh
+        BoneShapeSpec { half_extents: Vec3::new(0.052, 0.18, 0.052), mass: 4.2, color: [0.20, 0.24, 0.34, 1.0] }, // R Shin
+        BoneShapeSpec { half_extents: Vec3::new(0.052, 0.042, 0.11), mass: 1.3, color: [0.14, 0.14, 0.16, 1.0] }, // R Foot
+    ];
+
+    // Collision group: GROUP_2 for character limbs, interacting with everything EXCEPT GROUP_2
+    // (jointed adjacent parts never clip; ground/props/cars use GROUP_1).
+    let limb_groups = InteractionGroups::new(Group::GROUP_2, !Group::GROUP_2);
+
+    let mut body_handles = [RigidBodyHandle::invalid(); BoneId::COUNT];
+    let mut col_handles = [ColliderHandle::invalid(); BoneId::COUNT];
+    let mut total_mass = 0.0f32;
+
+    for &bone in &BoneId::ALL {
+        let idx = bone as usize;
+        let spec = specs[idx];
+        total_mass += spec.mass;
+
+        let rb = RigidBodyBuilder::dynamic()
+            .position(glam_to_iso(to_world(rest_centers[idx]), yaw_rot))
+            .linear_damping(0.25)
+            .angular_damping(0.5)
+            .can_sleep(false)
+            .build();
+        let rb_handle = bodies.insert(rb);
+
+        let he = spec.half_extents;
+        let friction = if matches!(bone, BoneId::LeftFoot | BoneId::RightFoot) {
+            1.25
+        } else {
+            0.7
+        };
+
+        let col = if bone.is_arm() && !matches!(bone, BoneId::LeftHand | BoneId::RightHand) {
+            let r = he.y.min(he.z);
+            let hh = (he.x - r).max(0.02);
+            ColliderBuilder::capsule_x(hh, r)
+        } else if matches!(
+            bone,
+            BoneId::LeftThigh | BoneId::LeftShin | BoneId::RightThigh | BoneId::RightShin
+        ) {
+            let r = he.x.min(he.z);
+            let hh = (he.y - r).max(0.02);
+            ColliderBuilder::capsule_y(hh, r)
+        } else {
+            ColliderBuilder::cuboid(he.x, he.y, he.z)
+        }
+        .mass(spec.mass)
+        .friction(friction)
+        .restitution(0.05)
+        .collision_groups(limb_groups)
+        .build();
+
+        let col_handle = colliders.insert_with_parent(col, rb_handle, bodies);
+        body_handles[idx] = rb_handle;
+        col_handles[idx] = col_handle;
+    }
+
+    // Anatomical joints (anchor_world in local rest pose, limits [x, y, z] radians, stiffness_scale, max_torque)
+    struct JointDef {
+        parent: BoneId,
+        child: BoneId,
+        anchor_local: Vec3,
+        limits: [[f32; 2]; 3],
+        stiffness_scale: f32,
+        max_torque: f32,
+    }
+
+    let joint_defs = [
+        JointDef {
+            parent: BoneId::Pelvis,
+            child: BoneId::Spine,
+            anchor_local: Vec3::new(0.0, 1.01, 0.0),
+            limits: [[-0.55, 0.75], [-0.45, 0.45], [-0.45, 0.45]],
+            stiffness_scale: 2.0,
+            max_torque: 380.0,
+        },
+        JointDef {
+            parent: BoneId::Spine,
+            child: BoneId::Chest,
+            anchor_local: Vec3::new(0.0, 1.21, 0.0),
+            limits: [[-0.50, 0.65], [-0.45, 0.45], [-0.40, 0.40]],
+            stiffness_scale: 2.0,
+            max_torque: 340.0,
+        },
+        JointDef {
+            parent: BoneId::Chest,
+            child: BoneId::Head,
+            anchor_local: Vec3::new(0.0, 1.49, 0.0),
+            limits: [[-0.65, 0.65], [-0.95, 0.95], [-0.55, 0.55]],
+            stiffness_scale: 0.95,
+            max_torque: 90.0,
+        },
+        // Left Arm
+        JointDef {
+            parent: BoneId::Chest,
+            child: BoneId::LeftUpperArm,
+            anchor_local: Vec3::new(-0.18, 1.40, 0.0),
+            limits: [[-1.6, 1.6], [-1.7, 1.7], [-2.2, 1.5]],
+            stiffness_scale: 0.85,
+            max_torque: 120.0,
+        },
+        JointDef {
+            parent: BoneId::LeftUpperArm,
+            child: BoneId::LeftForearm,
+            anchor_local: Vec3::new(-0.45, 1.40, 0.0),
+            limits: [[-0.2, 0.2], [-0.05, 2.35], [-0.2, 0.2]],
+            stiffness_scale: 0.80,
+            max_torque: 85.0,
+        },
+        JointDef {
+            parent: BoneId::LeftForearm,
+            child: BoneId::LeftHand,
+            anchor_local: Vec3::new(-0.71, 1.40, 0.0),
+            limits: [[-0.7, 0.7], [-0.8, 0.8], [-0.8, 0.8]],
+            stiffness_scale: 0.65,
+            max_torque: 40.0,
+        },
+        // Right Arm
+        JointDef {
+            parent: BoneId::Chest,
+            child: BoneId::RightUpperArm,
+            anchor_local: Vec3::new(0.18, 1.40, 0.0),
+            limits: [[-1.6, 1.6], [-1.7, 1.7], [-1.5, 2.2]],
+            stiffness_scale: 0.85,
+            max_torque: 120.0,
+        },
+        JointDef {
+            parent: BoneId::RightUpperArm,
+            child: BoneId::RightForearm,
+            anchor_local: Vec3::new(0.45, 1.40, 0.0),
+            limits: [[-0.2, 0.2], [-2.35, 0.05], [-0.2, 0.2]],
+            stiffness_scale: 0.80,
+            max_torque: 85.0,
+        },
+        JointDef {
+            parent: BoneId::RightForearm,
+            child: BoneId::RightHand,
+            anchor_local: Vec3::new(0.71, 1.40, 0.0),
+            limits: [[-0.7, 0.7], [-0.8, 0.8], [-0.8, 0.8]],
+            stiffness_scale: 0.65,
+            max_torque: 40.0,
+        },
+        // Left Leg
+        JointDef {
+            parent: BoneId::Pelvis,
+            child: BoneId::LeftThigh,
+            anchor_local: Vec3::new(-0.10, 0.86, 0.0),
+            limits: [[-1.8, 1.1], [-0.6, 0.6], [-0.55, 0.75]],
+            stiffness_scale: 2.8,
+            max_torque: 550.0,
+        },
+        JointDef {
+            parent: BoneId::LeftThigh,
+            child: BoneId::LeftShin,
+            anchor_local: Vec3::new(-0.10, 0.47, 0.0),
+            limits: [[-0.05, 2.35], [-0.15, 0.15], [-0.15, 0.15]],
+            stiffness_scale: 2.8,
+            max_torque: 520.0,
+        },
+        JointDef {
+            parent: BoneId::LeftShin,
+            child: BoneId::LeftFoot,
+            anchor_local: Vec3::new(-0.10, 0.09, 0.0),
+            limits: [[-0.75, 0.75], [-0.35, 0.35], [-0.45, 0.45]],
+            stiffness_scale: 2.2,
+            max_torque: 260.0,
+        },
+        // Right Leg
+        JointDef {
+            parent: BoneId::Pelvis,
+            child: BoneId::RightThigh,
+            anchor_local: Vec3::new(0.10, 0.86, 0.0),
+            limits: [[-1.8, 1.1], [-0.6, 0.6], [-0.75, 0.55]],
+            stiffness_scale: 2.8,
+            max_torque: 550.0,
+        },
+        JointDef {
+            parent: BoneId::RightThigh,
+            child: BoneId::RightShin,
+            anchor_local: Vec3::new(0.10, 0.47, 0.0),
+            limits: [[-0.05, 2.35], [-0.15, 0.15], [-0.15, 0.15]],
+            stiffness_scale: 2.8,
+            max_torque: 520.0,
+        },
+        JointDef {
+            parent: BoneId::RightShin,
+            child: BoneId::RightFoot,
+            anchor_local: Vec3::new(0.10, 0.09, 0.0),
+            limits: [[-0.75, 0.75], [-0.35, 0.35], [-0.45, 0.45]],
+            stiffness_scale: 2.2,
+            max_torque: 260.0,
+        },
+    ];
+
+    let mut bone_joints = Vec::with_capacity(joint_defs.len());
+    for def in joint_defs {
+        let p_offset = def.anchor_local - rest_centers[def.parent as usize];
+        let c_offset = def.anchor_local - rest_centers[def.child as usize];
+
+        let mut joint = GenericJoint::new(JointAxesMask::LOCKED_SPHERICAL_AXES);
+        joint.set_contacts_enabled(false);
+        joint.set_local_anchor1(point![p_offset.x, p_offset.y, p_offset.z]);
+        joint.set_local_anchor2(point![c_offset.x, c_offset.y, c_offset.z]);
+        joint.set_limits(JointAxis::AngX, def.limits[0]);
+        joint.set_limits(JointAxis::AngY, def.limits[1]);
+        joint.set_limits(JointAxis::AngZ, def.limits[2]);
+
+        let handle = joints.insert(
+            body_handles[def.parent as usize],
+            body_handles[def.child as usize],
+            joint,
+            true,
+        );
+        bone_joints.push(BoneJoint {
+            parent: def.parent,
+            child: def.child,
+            handle,
+            stiffness_scale: def.stiffness_scale,
+            max_torque: def.max_torque,
+        });
+    }
+
+    HumanoidRig {
+        bodies: body_handles,
+        colliders: col_handles,
+        joints: bone_joints,
+        specs,
+        total_mass,
+    }
+}

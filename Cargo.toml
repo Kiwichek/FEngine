@@ -11,6 +11,7 @@ members = [
     "crates/fengine-core",
     "crates/fengine-editor",
     "crates/fengine-player",
+    "crates/kinesis",
     "examples/sandbox",
 ]
 
@@ -70,3 +71,12 @@ log = "0.4"
 env_logger = "0.11"
 thiserror = "2"
 slotmap = { version = "1", features = ["serde"] }
+
+[profile.dev.package.rapier3d]
+opt-level = 3
+
+[profile.dev.package.parry3d]
+opt-level = 3
+
+[profile.dev.package.nalgebra]
+opt-level = 3

@@ -1,8 +1,22 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use fengine_math::Vec3;
+use fengine_scene::kinesis::{BehaviorPreset, BoneId};
+use fengine_scene::SceneWorld;
 use mlua::{Function, Lua, Result as LuaResult};
 use thiserror::Error;
+
+/// Deferred Kinesis active-ragdoll command queued from Luau scripts.
+#[derive(Debug, Clone)]
+pub enum KinesisCommand {
+    Shove { dir: Vec3, strength: f32 },
+    HitBone { bone: BoneId, impulse: Vec3 },
+    CarHit { dir: Vec3, speed: f32 },
+    SetPreset { preset: BehaviorPreset },
+    ForceGetUp,
+    ReleaseGrabs,
+}
 
 #[derive(Debug, Error)]
 pub enum ScriptError {
@@ -41,6 +55,7 @@ impl ScriptLogBuffer {
 pub struct ScriptEngine {
     lua: Lua,
     pub logs: ScriptLogBuffer,
+    kinesis_queue: Arc<Mutex<Vec<KinesisCommand>>>,
     pub tick_count: u64,
     pub last_error: Option<String>,
 }
@@ -49,17 +64,23 @@ impl ScriptEngine {
     pub fn new() -> Result<Self, ScriptError> {
         let lua = Lua::new();
         let logs = ScriptLogBuffer::default();
-        Self::register_engine_api(&lua, logs.clone())?;
+        let kinesis_queue = Arc::new(Mutex::new(Vec::new()));
+        Self::register_engine_api(&lua, logs.clone(), kinesis_queue.clone())?;
 
         Ok(Self {
             lua,
             logs,
+            kinesis_queue,
             tick_count: 0,
             last_error: None,
         })
     }
 
-    fn register_engine_api(lua: &Lua, logs: ScriptLogBuffer) -> LuaResult<()> {
+    fn register_engine_api(
+        lua: &Lua,
+        logs: ScriptLogBuffer,
+        kinesis_queue: Arc<Mutex<Vec<KinesisCommand>>>,
+    ) -> LuaResult<()> {
         let engine_table = lua.create_table()?;
 
         let log_buf = logs.clone();
@@ -72,7 +93,129 @@ impl ScriptEngine {
         engine_table.set("version", "0.1.0")?;
 
         lua.globals().set("engine", engine_table)?;
+
+        let kinesis_table = lua.create_table()?;
+
+        let q = kinesis_queue.clone();
+        kinesis_table.set(
+            "shove",
+            lua.create_function(move |_, (dx, dy, dz, strength): (f32, f32, f32, f32)| {
+                if let Ok(mut guard) = q.lock() {
+                    guard.push(KinesisCommand::Shove {
+                        dir: Vec3::new(dx, dy, dz),
+                        strength,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+
+        let q = kinesis_queue.clone();
+        kinesis_table.set(
+            "hit_bone",
+            lua.create_function(move |_, (bone_name, ix, iy, iz): (String, f32, f32, f32)| {
+                if let Some(bone) = BoneId::from_name(&bone_name) {
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(KinesisCommand::HitBone {
+                            bone,
+                            impulse: Vec3::new(ix, iy, iz),
+                        });
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+
+        let q = kinesis_queue.clone();
+        kinesis_table.set(
+            "car_hit",
+            lua.create_function(move |_, (dx, dz, speed): (f32, f32, f32)| {
+                if let Ok(mut guard) = q.lock() {
+                    guard.push(KinesisCommand::CarHit {
+                        dir: Vec3::new(dx, 0.0, dz),
+                        speed,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+
+        let q = kinesis_queue.clone();
+        kinesis_table.set(
+            "set_preset",
+            lua.create_function(move |_, name: String| {
+                let preset = match name.to_ascii_lowercase().as_str() {
+                    "drunk" => Some(BehaviorPreset::Drunk),
+                    "aggressive" => Some(BehaviorPreset::Aggressive),
+                    "injured" => Some(BehaviorPreset::Injured),
+                    "limp" => Some(BehaviorPreset::Limp),
+                    "normal" => Some(BehaviorPreset::Normal),
+                    _ => None,
+                };
+                if let Some(preset) = preset {
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(KinesisCommand::SetPreset { preset });
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+
+        let q = kinesis_queue.clone();
+        kinesis_table.set(
+            "force_get_up",
+            lua.create_function(move |_, ()| {
+                if let Ok(mut guard) = q.lock() {
+                    guard.push(KinesisCommand::ForceGetUp);
+                }
+                Ok(())
+            })?,
+        )?;
+
+        let q = kinesis_queue;
+        kinesis_table.set(
+            "release_grabs",
+            lua.create_function(move |_, ()| {
+                if let Ok(mut guard) = q.lock() {
+                    guard.push(KinesisCommand::ReleaseGrabs);
+                }
+                Ok(())
+            })?,
+        )?;
+
+        lua.globals().set("kinesis", kinesis_table)?;
         Ok(())
+    }
+
+    /// Drains any pending Luau `kinesis.*` commands and executes them on `scene`.
+    pub fn apply_kinesis_commands(&self, scene: &mut SceneWorld) {
+        let cmds: Vec<KinesisCommand> = self
+            .kinesis_queue
+            .lock()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        for cmd in cmds {
+            match cmd {
+                KinesisCommand::Shove { dir, strength } => {
+                    scene.shove_ragdoll(None, dir, strength);
+                }
+                KinesisCommand::HitBone { bone, impulse } => {
+                    scene.hit_ragdoll_bone(None, bone, impulse, None);
+                }
+                KinesisCommand::CarHit { dir, speed } => {
+                    scene.car_hit_ragdoll(None, dir, speed);
+                }
+                KinesisCommand::SetPreset { preset } => {
+                    scene.set_ragdoll_preset(None, preset);
+                }
+                KinesisCommand::ForceGetUp => {
+                    scene.force_ragdoll_get_up(None);
+                }
+                KinesisCommand::ReleaseGrabs => {
+                    scene.release_ragdoll_grabs(None);
+                }
+            }
+        }
     }
 
     /// Loads and executes a Luau file, then invokes global `on_init()` if defined.
@@ -112,5 +255,54 @@ impl ScriptEngine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fengine_scene::kinesis::BehaviorPreset;
+    use fengine_scene::{PhysicsBodyType, PhysicsComponent, RagdollComponent};
+
+    #[test]
+    fn test_luau_kinesis_bindings_drive_scene_ragdoll() {
+        let mut world = SceneWorld::new();
+        let ground = world.spawn_node("Ground", None);
+        if let Some(n) = world.nodes.get_mut(ground) {
+            n.physics = Some(PhysicsComponent {
+                body_type: PhysicsBodyType::Static,
+                half_extents: Vec3::new(10.0, 0.5, 10.0),
+                ..Default::default()
+            });
+            n.transform.translation = Vec3::new(0.0, -0.5, 0.0);
+        }
+        let actor = world.spawn_node("Actor", None);
+        if let Some(n) = world.nodes.get_mut(actor) {
+            n.ragdoll = Some(RagdollComponent::default());
+        }
+        world.rebuild_physics();
+
+        let mut script = ScriptEngine::new().unwrap();
+        script
+            .load_source(
+                r#"
+                function on_init()
+                    kinesis.set_preset("Drunk")
+                    kinesis.shove(1.0, 0.0, 0.2, 85.0)
+                    kinesis.hit_bone("LeftShin", 0.0, 0.0, 25.0)
+                end
+                "#,
+                "test_kinesis.luau",
+            )
+            .unwrap();
+
+        script.apply_kinesis_commands(&mut world);
+        for _ in 0..10 {
+            world.step_physics(1.0 / 60.0);
+        }
+
+        let ch = world.ragdolls.get(&actor).unwrap();
+        assert_eq!(ch.config.preset, BehaviorPreset::Drunk);
+        assert!(ch.debug.com.y.is_finite());
     }
 }

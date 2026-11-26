@@ -13,10 +13,11 @@ use egui_snarl::Snarl;
 use fengine_core::{init_engine_logger, EngineConfig, EngineContext, GameCallbacks};
 use fengine_math::{Transform, Vec3};
 use fengine_rhi::{DebugLineList, SceneDrawItem, SceneFrameDrawData, SceneMeshUpload, SceneVertex};
+use fengine_scene::kinesis::BehaviorPreset;
 use fengine_scene::mesh::{create_cube, create_plane, create_uv_sphere, load_gltf_meshes, MeshData};
 use fengine_scene::{
     LightComponent, LightKind, MaterialData, MeshKind, MeshRendererComponent, Node, NodeId,
-    PhysicsBodyType, PhysicsComponent, SceneSnapshot, SceneWorld,
+    PhysicsBodyType, PhysicsComponent, RagdollComponent, SceneSnapshot, SceneWorld,
 };
 use fengine_vfs::project::{FEngineProject, PROJECT_FILE_NAME};
 use fengine_vfs::{HotReloadWatcher, VfsManager};
@@ -198,6 +199,7 @@ struct FEngineEditor {
     show_grid: bool,
     show_trajectory: bool,
     show_lights: bool,
+    show_kinesis_debug: bool,
     viewport_menu_pos: Option<egui::Pos2>,
     cached_trajectory: Vec<DebugLineList>,
     cached_trajectory_hash: u64,
@@ -248,6 +250,7 @@ impl FEngineEditor {
             show_grid: true,
             show_trajectory: true,
             show_lights: true,
+            show_kinesis_debug: true,
             viewport_menu_pos: None,
             cached_trajectory: Vec::new(),
             cached_trajectory_hash: 0,
@@ -333,6 +336,122 @@ impl FEngineEditor {
 
         world.rebuild_physics();
         *selected = Some(cube);
+    }
+
+    fn setup_kinesis_arena(world: &mut SceneWorld, selected: &mut Option<NodeId>) {
+        // Large ground plane
+        let ground = world.spawn_node("ArenaGround", None);
+        if let Some(n) = world.nodes.get_mut(ground) {
+            n.transform.scale = Vec3::new(4.0, 1.0, 4.0);
+            n.mesh_renderer = Some(MeshRendererComponent {
+                mesh: MeshKind::Plane,
+                material: MaterialData {
+                    base_color: [0.25, 0.28, 0.32, 1.0],
+                    metallic: 0.05,
+                    roughness: 0.9,
+                },
+            });
+            n.physics = Some(PhysicsComponent {
+                body_type: PhysicsBodyType::Static,
+                half_extents: Vec3::new(5.0, 0.05, 5.0),
+                restitution: 0.1,
+                friction: 1.0,
+                ..Default::default()
+            });
+        }
+
+        // Sunlight
+        let sun = world.spawn_node("SunLight", None);
+        if let Some(n) = world.nodes.get_mut(sun) {
+            n.transform.translation = Vec3::new(4.0, 6.0, 4.0);
+            n.transform.rotation =
+                fengine_math::Quat::from_euler(fengine_math::EulerRot::YXZ, 0.5, -0.9, 0.0);
+            n.light = Some(LightComponent {
+                kind: LightKind::Directional,
+                color: [1.0, 0.97, 0.92],
+                intensity: 1.6,
+            });
+        }
+
+        // Grab handrail bar right beside the primary character's right arm
+        let rail = world.spawn_node("GrabHandrail", None);
+        if let Some(n) = world.nodes.get_mut(rail) {
+            n.transform.translation = Vec3::new(0.62, 1.48, 0.0);
+            n.transform.scale = Vec3::new(0.14, 0.14, 3.2);
+            n.mesh_renderer = Some(MeshRendererComponent {
+                mesh: MeshKind::Cube,
+                material: MaterialData {
+                    base_color: [0.95, 0.78, 0.18, 1.0],
+                    metallic: 0.6,
+                    roughness: 0.3,
+                },
+            });
+            n.physics = Some(PhysicsComponent {
+                body_type: PhysicsBodyType::Static,
+                half_extents: Vec3::splat(0.5),
+                restitution: 0.1,
+                friction: 1.0,
+                ..Default::default()
+            });
+        }
+
+        // Stair steps + elevated drop ledge behind the character
+        for (idx, (y, z, sy, sz, name)) in [
+            (0.15, 2.0, 0.30, 0.55, "StairStep_1"),
+            (0.45, 2.55, 0.30, 0.55, "StairStep_2"),
+            (0.75, 3.10, 0.30, 0.55, "StairStep_3"),
+            (1.10, 4.10, 0.40, 1.50, "ElevatedLedge"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = idx;
+            let step = world.spawn_node(name, None);
+            if let Some(n) = world.nodes.get_mut(step) {
+                n.transform.translation = Vec3::new(0.0, y, z);
+                n.transform.scale = Vec3::new(3.2, sy, sz);
+                n.mesh_renderer = Some(MeshRendererComponent {
+                    mesh: MeshKind::Cube,
+                    material: MaterialData {
+                        base_color: [0.42, 0.45, 0.50, 1.0],
+                        metallic: 0.1,
+                        roughness: 0.8,
+                    },
+                });
+                n.physics = Some(PhysicsComponent {
+                    body_type: PhysicsBodyType::Static,
+                    half_extents: Vec3::splat(0.5),
+                    restitution: 0.1,
+                    friction: 0.9,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Primary Normal active ragdoll standing next to the grab rail
+        let actor = world.spawn_node("KinesisActor", None);
+        if let Some(n) = world.nodes.get_mut(actor) {
+            n.transform.translation = Vec3::new(0.0, 0.02, 0.0);
+            n.ragdoll = Some(RagdollComponent::default());
+        }
+
+        // Secondary Drunk active ragdoll to test stumble & gait
+        let drunk = world.spawn_node("DrunkActor", None);
+        if let Some(n) = world.nodes.get_mut(drunk) {
+            n.transform.translation = Vec3::new(-2.2, 0.02, -0.4);
+            let mut cfg = fengine_scene::kinesis::KinesisConfig::default();
+            cfg.apply_preset(BehaviorPreset::Drunk);
+            n.ragdoll = Some(RagdollComponent {
+                preset: BehaviorPreset::Drunk,
+                muscle_strength: cfg.muscle_strength,
+                balance_strength: cfg.balance_strength,
+                grab_enabled: true,
+                auto_get_up: true,
+            });
+        }
+
+        world.rebuild_physics();
+        *selected = Some(actor);
     }
 
     fn toggle_play(&mut self, engine: &mut EngineContext<'_>) {
@@ -521,6 +640,7 @@ impl<'a, 'b> TabViewer for EditorTabViewer<'a, 'b> {
                     self.engine.scene,
                     &mut self.editor.selected_node,
                     &mut self.editor.commands,
+                    self.editor.play_state == PlayState::Playing,
                 );
             }
             EditorTab::AssetBrowser => {
@@ -656,6 +776,7 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
             ui.checkbox(&mut self.editor.show_grid, "Grid");
             ui.checkbox(&mut self.editor.show_trajectory, "Trajectory");
             ui.checkbox(&mut self.editor.show_lights, "Lights");
+            ui.checkbox(&mut self.editor.show_kinesis_debug, "Kinesis");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("FPS: {:.0}", self.engine.fps));
             });
@@ -844,7 +965,7 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                         if id == self.engine.scene.root || !node.enabled {
                             continue;
                         }
-                        if node.mesh_renderer.is_none() && node.light.is_none() {
+                        if node.mesh_renderer.is_none() && node.light.is_none() && node.ragdoll.is_none() {
                             continue;
                         }
                         let world_pos = self
@@ -873,7 +994,22 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
         if !gizmo_used && (lmb_clicked || rmb_clicked) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let (ray_o, ray_d) = self.editor.camera.screen_to_ray(pos, rect);
-                if let Some((hit_id, _dist)) = self.engine.scene.raycast_nodes(ray_o, ray_d) {
+                if self.editor.play_state == PlayState::Playing && lmb_clicked {
+                    if let Some((hit_node, hit_bone, hit_pt, _toi)) =
+                        self.engine.scene.raycast_ragdoll_bone(ray_o, ray_d)
+                    {
+                        let imp = ray_d.normalize_or_zero() * 55.0;
+                        self.engine
+                            .scene
+                            .hit_ragdoll_bone(Some(hit_node), hit_bone, imp, Some(hit_pt));
+                        log::info!("[Kinesis] Shot bone {}", hit_bone.name());
+                        self.editor.selected_nodes = vec![hit_node];
+                        self.editor.selected_node = Some(hit_node);
+                    } else if let Some((hit_id, _dist)) = self.engine.scene.raycast_nodes(ray_o, ray_d) {
+                        self.editor.selected_nodes = vec![hit_id];
+                        self.editor.selected_node = Some(hit_id);
+                    }
+                } else if let Some((hit_id, _dist)) = self.engine.scene.raycast_nodes(ray_o, ray_d) {
                     if lmb_clicked && ui.input(|i| i.modifiers.shift) {
                         if !self.editor.selected_nodes.contains(&hit_id) {
                             self.editor.selected_nodes.push(hit_id);
@@ -1187,7 +1323,70 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
             }
         }
 
+        // Render all 16 anatomical limbs of active Kinesis ragdolls
+        let mut kinesis_gizmos: Vec<DebugLineList> = Vec::new();
+        for (&node_id, ch) in &self.engine.scene.ragdolls {
+            let is_sel = self.editor.selected_node == Some(node_id)
+                || self.editor.selected_nodes.contains(&node_id);
+            for bt in ch.rig.bone_transforms(&self.engine.scene.rigid_body_set) {
+                let bone_mat = fengine_math::Mat4::from_scale_rotation_translation(
+                    bt.half_extents * 2.0,
+                    bt.rotation,
+                    bt.position,
+                );
+                items.push(SceneDrawItem {
+                    mesh_key: 1,
+                    model: bone_mat.to_cols_array_2d(),
+                    base_color: bt.color,
+                    metallic: 0.08,
+                    roughness: 0.65,
+                    selected: is_sel,
+                    bounds_min: [-0.5; 3],
+                    bounds_max: [0.5; 3],
+                });
+            }
+
+            if self.editor.show_kinesis_debug {
+                let d = &ch.debug;
+                let r = 0.09f32;
+                let cross = |p: Vec3| -> Vec<([f32; 3], [f32; 3])> {
+                    vec![
+                        ([p.x - r, p.y, p.z], [p.x + r, p.y, p.z]),
+                        ([p.x, p.y - r, p.z], [p.x, p.y + r, p.z]),
+                        ([p.x, p.y, p.z - r], [p.x, p.y, p.z + r]),
+                    ]
+                };
+                // Yellow COM cross
+                kinesis_gizmos.push(DebugLineList {
+                    segments: cross(d.com),
+                    color: [1.0, 0.92, 0.2, 1.0],
+                });
+                // Magenta Capture Point & Support Center line
+                let mut cp_segs = cross(d.capture_point);
+                cp_segs.push((d.support_center.to_array(), d.capture_point.to_array()));
+                kinesis_gizmos.push(DebugLineList {
+                    segments: cp_segs,
+                    color: [0.95, 0.25, 0.90, 1.0],
+                });
+                if let Some(impact) = d.predicted_impact {
+                    kinesis_gizmos.push(DebugLineList {
+                        segments: cross(impact),
+                        color: [1.0, 0.45, 0.15, 1.0],
+                    });
+                }
+                for gt in d.grab_targets.into_iter().flatten() {
+                    let mut segs = cross(gt);
+                    segs.push((d.com.to_array(), gt.to_array()));
+                    kinesis_gizmos.push(DebugLineList {
+                        segments: segs,
+                        color: [0.15, 0.95, 0.95, 1.0],
+                    });
+                }
+            }
+        }
+
         let mut debug_lines = light_gizmos;
+        debug_lines.extend(kinesis_gizmos);
         if self.editor.show_trajectory {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1506,6 +1705,28 @@ impl GameCallbacks for FEngineEditor {
                             engine.scene,
                             &mut self.selected_node,
                         );
+                        ui.close();
+                    }
+                    if ui.button("Kinesis Character").clicked() {
+                        let mut t = Node::empty("KinesisActor", Some(parent));
+                        t.transform.translation = Vec3::new(0.0, 0.02, 0.0);
+                        t.ragdoll = Some(RagdollComponent::default());
+                        self.commands.push_and_execute(
+                            EditorCommand::CreateNode {
+                                created: None,
+                                parent,
+                                template: t,
+                            },
+                            engine.scene,
+                            &mut self.selected_node,
+                        );
+                        ui.close();
+                    }
+                    if ui.button("Kinesis Test Arena").clicked() {
+                        *engine.scene = SceneWorld::new();
+                        Self::setup_kinesis_arena(engine.scene, &mut self.selected_node);
+                        self.current_scene_path = None;
+                        self.commands.clear();
                         ui.close();
                     }
                     ui.separator();

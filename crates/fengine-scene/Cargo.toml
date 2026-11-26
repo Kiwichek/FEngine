@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 fengine-math = { path = "../fengine-math" }
+kinesis = { path = "../kinesis" }
 rapier3d = { workspace = true }
 gltf = { workspace = true }
 slotmap = { workspace = true }

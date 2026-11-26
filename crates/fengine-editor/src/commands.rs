@@ -1,7 +1,7 @@
 use fengine_math::Transform;
 use fengine_scene::{
-    LightComponent, MeshRendererComponent, Node, NodeId, PhysicsComponent, SceneWorld,
-    ScriptComponent,
+    LightComponent, MeshRendererComponent, Node, NodeId, PhysicsComponent, RagdollComponent,
+    SceneWorld, ScriptComponent,
 };
 
 /// Reversible editor action stored in the Command Stack.
@@ -43,6 +43,11 @@ pub enum EditorCommand {
         old: Option<ScriptComponent>,
         new: Option<ScriptComponent>,
     },
+    SetRagdoll {
+        node: NodeId,
+        old: Option<RagdollComponent>,
+        new: Option<RagdollComponent>,
+    },
     CreateNode {
         created: Option<NodeId>,
         parent: NodeId,
@@ -64,6 +69,7 @@ impl EditorCommand {
             Self::SetLight { .. } => "Edit Light".to_string(),
             Self::SetPhysics { .. } => "Edit Physics".to_string(),
             Self::SetScript { .. } => "Edit Script".to_string(),
+            Self::SetRagdoll { .. } => "Edit Active Ragdoll".to_string(),
             Self::CreateNode { template, .. } => format!("Create '{}'", template.name),
             Self::DeleteNode { backup, .. } => {
                 let name = backup.as_ref().map(|n| n.name.as_str()).unwrap_or("Node");
@@ -75,8 +81,13 @@ impl EditorCommand {
     pub fn execute(&mut self, world: &mut SceneWorld, selected: &mut Option<NodeId>) {
         match self {
             Self::SetTransform { node, new, .. } => {
+                let mut rebuild = false;
                 if let Some(n) = world.nodes.get_mut(*node) {
                     n.transform = *new;
+                    rebuild = n.physics.is_some() || n.ragdoll.is_some();
+                }
+                if rebuild {
+                    world.rebuild_physics();
                 }
             }
             Self::RenameNode { node, new, .. } => {
@@ -110,6 +121,12 @@ impl EditorCommand {
                     n.script = new.clone();
                 }
             }
+            Self::SetRagdoll { node, new, .. } => {
+                if let Some(n) = world.nodes.get_mut(*node) {
+                    n.ragdoll = new.clone();
+                }
+                world.rebuild_physics();
+            }
             Self::CreateNode {
                 created,
                 parent,
@@ -142,8 +159,13 @@ impl EditorCommand {
     pub fn undo(&mut self, world: &mut SceneWorld, selected: &mut Option<NodeId>) {
         match self {
             Self::SetTransform { node, old, .. } => {
+                let mut rebuild = false;
                 if let Some(n) = world.nodes.get_mut(*node) {
                     n.transform = *old;
+                    rebuild = n.physics.is_some() || n.ragdoll.is_some();
+                }
+                if rebuild {
+                    world.rebuild_physics();
                 }
             }
             Self::RenameNode { node, old, .. } => {
@@ -176,6 +198,12 @@ impl EditorCommand {
                 if let Some(n) = world.nodes.get_mut(*node) {
                     n.script = old.clone();
                 }
+            }
+            Self::SetRagdoll { node, old, .. } => {
+                if let Some(n) = world.nodes.get_mut(*node) {
+                    n.ragdoll = old.clone();
+                }
+                world.rebuild_physics();
             }
             Self::CreateNode { created, .. } => {
                 if let Some(id) = created.take() {

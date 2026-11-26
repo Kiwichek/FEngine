@@ -269,11 +269,12 @@ impl<G: GameCallbacks> ApplicationHandler for EngineApp<G> {
                 let inst_fps = 1.0 / dt;
                 self.fps_smooth = self.fps_smooth * 0.92 + inst_fps * 0.08;
 
-                if !self.physics_paused {
-                    self.scene.step_physics(dt);
-                }
                 if !self.scripts_paused {
                     self.script.update(dt);
+                }
+                if !self.physics_paused {
+                    self.script.apply_kinesis_commands(&mut self.scene);
+                    self.scene.step_physics(dt);
                 }
 
                 let Some(ui) = self.ui.as_mut() else { return };

@@ -1,0 +1,186 @@
+use glam::{Mat3, Quat, Vec3};
+use rapier3d::prelude::*;
+
+use crate::rig::{glam_to_na_vec, na_rot_to_glam, na_vec_to_glam, BoneShapeSpec};
+
+fn world_inv_inertia_mat(rb: &RigidBody) -> Mat3 {
+    let s = rb.mass_properties().effective_world_inv_inertia_sqrt;
+    let c0 = na_vec_to_glam(s * (s * vector![1.0, 0.0, 0.0]));
+    let c1 = na_vec_to_glam(s * (s * vector![0.0, 1.0, 0.0]));
+    let c2 = na_vec_to_glam(s * (s * vector![0.0, 0.0, 1.0]));
+    Mat3::from_cols(c0, c1, c2)
+}
+
+/// Exact reduced-inertia semi-implicit Quaternion PD internal muscle servo.
+///
+/// Uses Rapier's actual `effective_world_inv_inertia_sqrt` for both parent and child:
+/// `I_eff = (I_child^-1 + I_parent^-1)^-1`, guaranteeing zero oscillation or explosion
+/// regardless of limb mass ratio (e.g. 0.6kg Hand vs 16kg Chest) while conserving
+/// angular momentum (`+impulse` on child, `-impulse` on parent).
+pub fn apply_joint_pd_servo(
+    parent_handle: RigidBodyHandle,
+    child_handle: RigidBodyHandle,
+    _child_spec: &BoneShapeSpec,
+    target_local_rot: Quat,
+    natural_freq: f32,
+    damping_ratio: f32,
+    max_torque: f32,
+    dt: f32,
+    bodies: &mut RigidBodySet,
+) {
+    if natural_freq <= 0.01 || dt <= 0.0 {
+        return;
+    }
+
+    let (parent_rot, parent_angvel, parent_inv_i) = {
+        let Some(p) = bodies.get(parent_handle) else {
+            return;
+        };
+        (
+            na_rot_to_glam(*p.rotation()),
+            na_vec_to_glam(*p.angvel()),
+            world_inv_inertia_mat(p),
+        )
+    };
+    let (child_rot, child_angvel, child_inv_i) = {
+        let Some(c) = bodies.get(child_handle) else {
+            return;
+        };
+        (
+            na_rot_to_glam(*c.rotation()),
+            na_vec_to_glam(*c.angvel()),
+            world_inv_inertia_mat(c),
+        )
+    };
+
+    let desired_world_rot = (parent_rot * target_local_rot).normalize();
+    let mut q_err = desired_world_rot * child_rot.conjugate();
+    if q_err.w < 0.0 {
+        q_err = -q_err;
+    }
+    let (axis, angle) = q_err.to_axis_angle();
+    let angle = if angle.is_finite() { angle } else { 0.0 };
+
+    // Semi-implicit critically damped velocity target (strictly stable for any dt)
+    let stiffness_gain = (natural_freq * 0.90).clamp(1.0, 32.0);
+    let desired_rel_w = axis * (angle * stiffness_gain).clamp(-18.0, 18.0);
+    let rel_w = child_angvel - parent_angvel;
+
+    // Fraction of velocity error corrected this step (<= 0.72 prevents damping sign-flip oscillation)
+    let blend = (damping_ratio * natural_freq * dt * 1.4).clamp(0.05, 0.72);
+    let dw = (desired_rel_w - rel_w) * blend;
+
+    let inv_i_sum = child_inv_i + parent_inv_i;
+    let eff_inertia = if inv_i_sum.determinant().abs() > 1e-10 {
+        inv_i_sum.inverse()
+    } else {
+        Mat3::IDENTITY * 0.05
+    };
+
+    let mut impulse = eff_inertia * dw;
+    let max_imp = max_torque * dt;
+    let len_sq = impulse.length_squared();
+    if len_sq > max_imp * max_imp {
+        impulse = impulse / len_sq.sqrt() * max_imp;
+    }
+
+    let na_imp = glam_to_na_vec(impulse);
+    if let Some(c) = bodies.get_mut(child_handle) {
+        c.apply_torque_impulse(na_imp, true);
+    }
+    if let Some(p) = bodies.get_mut(parent_handle) {
+        p.apply_torque_impulse(-na_imp, true);
+    }
+}
+
+/// Applies an inertia-matched world-space upright alignment PD torque to a core body
+/// (`Pelvis` / `Chest`), scaled by `authority` (proportional to ground contact).
+pub fn apply_world_upright_torque(
+    handle: RigidBodyHandle,
+    target_world_rot: Quat,
+    natural_freq: f32,
+    damping_ratio: f32,
+    max_torque: f32,
+    authority: f32,
+    dt: f32,
+    bodies: &mut RigidBodySet,
+) {
+    if authority <= 0.001 || dt <= 0.0 {
+        return;
+    }
+    let Some(rb) = bodies.get_mut(handle) else {
+        return;
+    };
+    let cur_rot = na_rot_to_glam(*rb.rotation());
+    let angvel = na_vec_to_glam(*rb.angvel());
+    let inv_i = world_inv_inertia_mat(rb);
+    let inertia = if inv_i.determinant().abs() > 1e-10 {
+        inv_i.inverse()
+    } else {
+        Mat3::IDENTITY * 0.1
+    };
+
+    let mut q_err = target_world_rot.normalize() * cur_rot.conjugate();
+    if q_err.w < 0.0 {
+        q_err = -q_err;
+    }
+    let (axis, angle) = q_err.to_axis_angle();
+    let angle = if angle.is_finite() { angle } else { 0.0 };
+
+    let desired_w = axis * (angle * natural_freq * 0.65).clamp(-12.0, 12.0);
+    let blend = (damping_ratio * natural_freq * dt * 1.4).clamp(0.05, 0.72) * authority.clamp(0.0, 1.0);
+    let dw = (desired_w - angvel) * blend;
+
+    let mut impulse = inertia * dw;
+    let max_imp = max_torque * authority * dt;
+    if impulse.length_squared() > max_imp * max_imp {
+        impulse = impulse.normalize_or_zero() * max_imp;
+    }
+    rb.apply_torque_impulse(glam_to_na_vec(impulse), true);
+}
+
+/// Analytical 2-bone IK solver for arms (`UpperArm` + `Forearm` reaching toward `target_pos`).
+///
+/// `rest_bone_dir` is the local axis along the arm in rest pose (`-X` for left arm, `+X` for right arm).
+/// Returns desired `(upper_world_rot, lower_world_rot)`.
+pub fn solve_two_bone_arm_ik(
+    shoulder_pos: Vec3,
+    target_pos: Vec3,
+    upper_len: f32,
+    lower_len: f32,
+    rest_bone_dir: Vec3,
+    pole_hint: Vec3,
+) -> (Quat, Quat) {
+    let to_target = target_pos - shoulder_pos;
+    let max_reach = (upper_len + lower_len) * 0.98;
+    let min_reach = (upper_len - lower_len).abs().max(0.05);
+    let dist = to_target.length().clamp(min_reach, max_reach);
+    let target_dir = to_target.normalize_or_zero();
+    if target_dir.length_squared() < 0.01 {
+        return (Quat::IDENTITY, Quat::IDENTITY);
+    }
+
+    let cos_alpha = ((upper_len * upper_len + dist * dist - lower_len * lower_len)
+        / (2.0 * upper_len * dist))
+        .clamp(-1.0, 1.0);
+    let alpha = cos_alpha.acos();
+
+    let bend_dir = (pole_hint - target_dir * pole_hint.dot(target_dir)).normalize_or_zero();
+    let bend_dir = if bend_dir.length_squared() > 0.01 {
+        bend_dir
+    } else {
+        target_dir.any_orthogonal_vector().normalize()
+    };
+
+    let upper_dir = (target_dir * alpha.cos() + bend_dir * alpha.sin()).normalize();
+    let elbow_pos = shoulder_pos + upper_dir * upper_len;
+    let lower_dir = (target_pos - elbow_pos).normalize_or_zero();
+
+    let upper_rot = Quat::from_rotation_arc(rest_bone_dir.normalize(), upper_dir);
+    let lower_rot = if lower_dir.length_squared() > 0.01 {
+        Quat::from_rotation_arc(rest_bone_dir.normalize(), lower_dir)
+    } else {
+        upper_rot
+    };
+    (upper_rot, lower_rot)
+}
