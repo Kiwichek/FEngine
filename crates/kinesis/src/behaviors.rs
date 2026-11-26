@@ -147,6 +147,14 @@ enum StepSide {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GetUpPhase {
+    RollToProne,
+    HandsAndKnees,
+    HalfKneelPlant,
+    DriveToStand,
+}
+
 struct StepState {
     active_side: StepSide,
     phase: f32,
@@ -191,6 +199,9 @@ pub struct KinesisCharacter {
     bone_injury_timer: [f32; BoneId::COUNT],
     ground_still_timer: f32,
     get_up_timer: f32,
+    get_up_phase: GetUpPhase,
+    get_up_phase_time: f32,
+    get_up_lead_left: bool,
     get_up_stand: f32,
     grab_cooldown: f32,
     left_grab: Option<GrabConstraint>,
@@ -224,6 +235,9 @@ impl KinesisCharacter {
             bone_injury_timer: [0.0; BoneId::COUNT],
             ground_still_timer: 0.0,
             get_up_timer: 0.0,
+            get_up_phase: GetUpPhase::RollToProne,
+            get_up_phase_time: 0.0,
+            get_up_lead_left: true,
             get_up_stand: 0.0,
             grab_cooldown: 0.0,
             left_grab: None,
@@ -315,8 +329,53 @@ impl KinesisCharacter {
         if self.state != BehaviorState::Limp {
             self.state = BehaviorState::GettingUp;
             self.get_up_timer = 0.0;
+            self.get_up_phase = GetUpPhase::RollToProne;
+            self.get_up_phase_time = 0.0;
             self.get_up_stand = 0.0;
         }
+    }
+
+    fn begin_get_up(&mut self, sense: &EnvironmentSense, bodies: &RigidBodySet) {
+        let chest_pos = bodies
+            .get(self.rig.body(BoneId::Chest))
+            .map(|rb| na_vec_to_glam(rb.position().translation.vector))
+            .unwrap_or(sense.pelvis_pos + Vec3::Y * 0.4);
+        let chest_rot = bodies
+            .get(self.rig.body(BoneId::Chest))
+            .map(|rb| na_rot_to_glam(*rb.rotation()))
+            .unwrap_or(sense.pelvis_rot);
+        let pelvis_fwd_y = (sense.pelvis_rot * Vec3::Z).y;
+        let chest_fwd_y = (chest_rot * Vec3::Z).y;
+        let torso_diff = chest_pos.y - sense.pelvis_pos.y;
+
+        self.state = BehaviorState::GettingUp;
+        self.get_up_timer = 0.0;
+        self.get_up_phase_time = 0.0;
+        self.get_up_stand = 0.0;
+        self.ground_still_timer = 0.0;
+
+        // Pick lead leg from current foot placement or alternate naturally
+        let lf_y = bodies
+            .get(self.rig.body(BoneId::LeftFoot))
+            .map(|rb| rb.position().translation.y)
+            .unwrap_or(0.0);
+        let rf_y = bodies
+            .get(self.rig.body(BoneId::RightFoot))
+            .map(|rb| rb.position().translation.y)
+            .unwrap_or(0.0);
+        self.get_up_lead_left = if (lf_y - rf_y).abs() > 0.04 {
+            lf_y > rf_y
+        } else {
+            ((self.time * 3.0) as u32) % 2 == 0
+        };
+
+        self.get_up_phase = if sense.pelvis_up_dot >= 0.42 && torso_diff >= 0.14 {
+            GetUpPhase::HalfKneelPlant
+        } else if pelvis_fwd_y > 0.15 || chest_fwd_y > 0.20 {
+            GetUpPhase::RollToProne
+        } else {
+            GetUpPhase::HandsAndKnees
+        };
     }
 
     /// Main per-physics-step update: senses environment, runs behavior FSM, computes procedural
@@ -345,7 +404,11 @@ impl KinesisCharacter {
         }
 
         let sense = self.sense_environment(bodies, colliders, query_pipeline);
+        let prev_state = self.state;
         self.update_state_machine(&sense, dt, joints);
+        if self.state == BehaviorState::GettingUp && prev_state != BehaviorState::GettingUp {
+            self.begin_get_up(&sense, bodies);
+        }
 
         if self.state == BehaviorState::Limp {
             self.debug = KinesisDebugInfo {
@@ -1071,6 +1134,8 @@ impl KinesisCharacter {
         dt: f32,
         bodies: &mut RigidBodySet,
     ) {
+        self.get_up_phase_time += dt;
+
         let chest_pos = bodies
             .get(self.rig.body(BoneId::Chest))
             .map(|rb| na_vec_to_glam(rb.position().translation.vector))
@@ -1089,12 +1154,16 @@ impl KinesisCharacter {
             .map(|rb| na_vec_to_glam(rb.position().translation.vector))
             .unwrap_or(sense.pelvis_pos);
         let feet_center = (lf_pos + rf_pos) * 0.5;
+        let ground_y = sense
+            .predicted_impact
+            .map(|p| p.y)
+            .unwrap_or(sense.pelvis_pos.y - sense.pelvis_ground_dist);
 
         let pelvis_fwd_y = (sense.pelvis_rot * Vec3::Z).y;
         let chest_fwd_y = (chest_rot * Vec3::Z).y;
         let torso_height_diff = chest_pos.y - sense.pelvis_pos.y;
 
-        // Shortest-arc upright rotations eliminate arbitrary yaw spinning during roll/get-up
+        // Shortest-arc upright rotations eliminate artificial yaw spin
         let chest_cur_up = (chest_rot * Vec3::Y).normalize_or_zero();
         let pelvis_cur_up = (sense.pelvis_rot * Vec3::Y).normalize_or_zero();
         let arc_chest = if chest_cur_up.y > -0.95 {
@@ -1107,191 +1176,395 @@ impl KinesisCharacter {
         } else {
             sense.pelvis_rot * Quat::from_rotation_x(std::f32::consts::PI)
         };
-        let pelvis_fwd_xz = Vec3::new(
-            (arc_pelvis * Vec3::Z).x,
-            0.0,
-            (arc_pelvis * Vec3::Z).z,
-        )
-        .normalize_or_zero();
+        let pelvis_fwd_xz = Vec3::new((arc_pelvis * Vec3::Z).x, 0.0, (arc_pelvis * Vec3::Z).z).normalize_or_zero();
         let facing_rot = if pelvis_fwd_xz.length_squared() > 0.1 {
             Quat::from_rotation_y(pelvis_fwd_xz.x.atan2(pelvis_fwd_xz.z))
         } else {
             Quat::from_rotation_y(self.facing_yaw)
         };
 
-        // Stage 1: Lying on back (supine) -> Deliberate dt-scaled roll onto side/stomach (no spinning!)
-        if sense.pelvis_up_dot < 0.42 && (pelvis_fwd_y > 0.15 || chest_fwd_y > 0.20) {
-            self.get_up_stand = (self.get_up_stand - dt * 1.2).max(0.0);
+        let smoothstep = |x: f32| -> f32 {
+            let t = x.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let lead_left = self.get_up_lead_left;
+        let sign = if lead_left { 1.0f32 } else { -1.0f32 };
 
-            pose[BoneId::Spine as usize] = Quat::from_euler(EulerRot::YXZ, 0.30, 0.20, 0.0);
-            pose[BoneId::Chest as usize] = Quat::from_euler(EulerRot::YXZ, 0.25, 0.15, 0.0);
-            pose[BoneId::Head as usize] = Quat::from_rotation_x(0.35);
-            pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 1.05, 0.0, 0.65);
-            pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(1.0);
-            pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 0.0, 0.0, -1.35);
-            pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-0.2);
+        match self.get_up_phase {
+            GetUpPhase::RollToProne => {
+                self.get_up_stand = 0.0;
+                // Reach across chest with one arm and tuck opposite knee to roll onto side/stomach
+                pose[BoneId::Spine as usize] = Quat::from_euler(EulerRot::YXZ, 0.32 * sign, 0.18, 0.0);
+                pose[BoneId::Chest as usize] = Quat::from_euler(EulerRot::YXZ, 0.25 * sign, 0.14, 0.0);
+                pose[BoneId::Head as usize] = Quat::from_euler(EulerRot::YXZ, 0.35 * sign, 0.30, 0.0);
 
-            pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-1.05);
-            pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(1.65);
-            pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-0.10);
-            pose[BoneId::RightShin as usize] = Quat::from_rotation_x(0.20);
+                if lead_left {
+                    pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 1.05, 0.0, 0.55);
+                    pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(1.0);
+                    pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 0.0, 0.0, -1.38);
+                    pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-0.2);
+                    pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-1.10);
+                    pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(1.75);
+                    pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-0.10);
+                    pose[BoneId::RightShin as usize] = Quat::from_rotation_x(0.20);
+                } else {
+                    pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, -1.05, 0.0, -0.55);
+                    pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-1.0);
+                    pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 0.0, 0.0, 1.38);
+                    pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(0.2);
+                    pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-1.10);
+                    pose[BoneId::RightShin as usize] = Quat::from_rotation_x(1.75);
+                    pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-0.10);
+                    pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(0.20);
+                }
 
-            // Weight-matched dt-scaled roll around longitudinal spine axis toward prone (~2.6 rad/s)
-            let spine_axis = (chest_pos - sense.pelvis_pos).normalize_or_zero();
-            let roll_axis = if spine_axis.length_squared() > 0.25 {
-                spine_axis
-            } else {
-                (sense.pelvis_rot * Vec3::Y).normalize_or_zero()
-            };
-            for &b in &[BoneId::Pelvis, BoneId::Chest] {
-                if let Some(rb) = bodies.get_mut(self.rig.body(b)) {
-                    let cur_w = na_vec_to_glam(*rb.angvel());
-                    let cur_roll = cur_w.dot(roll_axis);
-                    let dw = (2.6 - cur_roll).clamp(-2.5, 2.5);
-                    let torque = (dw * rb.mass() * 2.2).clamp(-65.0, 65.0);
-                    rb.apply_torque_impulse(glam_to_na_vec(roll_axis * (torque * dt)), true);
+                // Weight-matched dt-scaled roll along longitudinal spine axis (~2.5 rad/s)
+                let spine_axis = (chest_pos - sense.pelvis_pos).normalize_or_zero();
+                let roll_axis = if spine_axis.length_squared() > 0.25 {
+                    spine_axis
+                } else {
+                    (sense.pelvis_rot * Vec3::Y).normalize_or_zero()
+                };
+                let target_roll = 2.5 * sign;
+                for &b in &[BoneId::Pelvis, BoneId::Chest] {
+                    if let Some(rb) = bodies.get_mut(self.rig.body(b)) {
+                        let cur_w = na_vec_to_glam(*rb.angvel());
+                        let cur_roll = cur_w.dot(roll_axis);
+                        let dw = (target_roll - cur_roll).clamp(-2.5, 2.5);
+                        let torque = (dw * rb.mass() * 2.2).clamp(-65.0, 65.0);
+                        rb.apply_torque_impulse(glam_to_na_vec(roll_axis * (torque * dt)), true);
+                    }
+                }
+
+                if (pelvis_fwd_y < 0.12 && chest_fwd_y < 0.18) || self.get_up_phase_time > 1.35 {
+                    self.get_up_phase = GetUpPhase::HandsAndKnees;
+                    self.get_up_phase_time = 0.0;
                 }
             }
-            return;
-        }
 
-        // Stage 2: Prone/Side -> Push chest upright while tucking knees underneath into crouch
-        if sense.pelvis_up_dot < 0.38 || torso_height_diff < 0.14 {
-            self.get_up_stand = (self.get_up_stand - dt * 0.5).max(0.0);
+            GetUpPhase::HandsAndKnees => {
+                self.get_up_stand = 0.0;
+                pose[BoneId::Spine as usize] = Quat::from_rotation_x(-0.08);
+                pose[BoneId::Chest as usize] = Quat::from_rotation_x(-0.08);
+                pose[BoneId::Head as usize] = Quat::from_rotation_x(-0.28);
 
-            pose[BoneId::Spine as usize] = Quat::IDENTITY;
-            pose[BoneId::Chest as usize] = Quat::IDENTITY;
-            pose[BoneId::Head as usize] = Quat::from_rotation_x(-0.10);
+                // Asymmetric knee tuck toward crawl/half-kneel preparation
+                if lead_left {
+                    pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-1.32);
+                    pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(2.00);
+                    pose[BoneId::LeftFoot as usize] = Quat::from_rotation_x(-0.40);
+                    pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-1.05);
+                    pose[BoneId::RightShin as usize] = Quat::from_rotation_x(1.80);
+                    pose[BoneId::RightFoot as usize] = Quat::from_rotation_x(-0.55);
+                } else {
+                    pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-1.32);
+                    pose[BoneId::RightShin as usize] = Quat::from_rotation_x(2.00);
+                    pose[BoneId::RightFoot as usize] = Quat::from_rotation_x(-0.40);
+                    pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-1.05);
+                    pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(1.80);
+                    pose[BoneId::LeftFoot as usize] = Quat::from_rotation_x(-0.55);
+                }
 
-            pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 0.85, 0.0, 0.90);
-            pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(0.65);
-            pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, -0.85, 0.0, -0.90);
-            pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-0.65);
+                // Ground-anchored 2-bone arm IK: plant hands onto the floor to push torso up
+                let fwd_xz = Vec3::new(chest_cur_up.x, 0.0, chest_cur_up.z);
+                let fwd_xz = if fwd_xz.length_squared() > 0.04 {
+                    fwd_xz.normalize()
+                } else {
+                    facing_rot * Vec3::Z
+                };
+                let right_xz = Vec3::Y.cross(fwd_xz).normalize_or_zero();
+                let chest_inv = chest_rot.conjugate();
 
-            pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-1.25);
-            pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(1.95);
-            pose[BoneId::LeftFoot as usize] = Quat::from_rotation_x(-0.55);
-            pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-1.25);
-            pose[BoneId::RightShin as usize] = Quat::from_rotation_x(1.95);
-            pose[BoneId::RightFoot as usize] = Quat::from_rotation_x(-0.55);
+                let l_shoulder = bodies
+                    .get(self.rig.body(BoneId::LeftUpperArm))
+                    .map(|rb| na_vec_to_glam(rb.position().translation.vector))
+                    .unwrap_or(chest_pos);
+                let r_shoulder = bodies
+                    .get(self.rig.body(BoneId::RightUpperArm))
+                    .map(|rb| na_vec_to_glam(rb.position().translation.vector))
+                    .unwrap_or(chest_pos);
 
-            apply_world_upright_torque(
-                self.rig.body(BoneId::Pelvis),
-                arc_pelvis,
-                12.0,
-                0.92,
-                340.0,
-                0.85,
-                dt,
-                bodies,
-            );
-            apply_world_upright_torque(
-                self.rig.body(BoneId::Chest),
-                arc_chest,
-                13.0,
-                0.92,
-                340.0,
-                0.95,
-                dt,
-                bodies,
-            );
+                let l_floor_target = Vec3::new(chest_pos.x, ground_y + 0.05, chest_pos.z) + fwd_xz * 0.25 - right_xz * 0.22;
+                let r_floor_target = Vec3::new(chest_pos.x, ground_y + 0.05, chest_pos.z) + fwd_xz * 0.25 + right_xz * 0.22;
 
-            let to_feet_xz = Vec3::new(feet_center.x - sense.pelvis_pos.x, 0.0, feet_center.z - sense.pelvis_pos.z);
-            if let Some(chest_rb) = bodies.get_mut(self.rig.body(BoneId::Chest)) {
-                let cv = na_vec_to_glam(*chest_rb.linvel());
-                let up_assist = if chest_pos.y < sense.support_center.y + 0.90 && cv.y < 0.70 {
-                    (320.0 - cv.y * 160.0).clamp(0.0, 340.0)
+                let (lu, lf) = solve_two_bone_arm_ik(l_shoulder, l_floor_target, 0.26, 0.24, Vec3::NEG_X, Vec3::Y);
+                let (ru, rf) = solve_two_bone_arm_ik(r_shoulder, r_floor_target, 0.26, 0.24, Vec3::X, Vec3::Y);
+                pose[BoneId::LeftUpperArm as usize] = chest_inv * lu;
+                pose[BoneId::LeftForearm as usize] = lu.conjugate() * lf;
+                pose[BoneId::RightUpperArm as usize] = chest_inv * ru;
+                pose[BoneId::RightForearm as usize] = ru.conjugate() * rf;
+
+                // Tilt torso up to angled quadruped / kneeling crouch (~35 deg pitch) instead of snapping vertical
+                apply_world_upright_torque(
+                    self.rig.body(BoneId::Pelvis),
+                    arc_pelvis * Quat::from_rotation_x(0.32),
+                    11.0,
+                    0.92,
+                    290.0,
+                    0.85,
+                    dt,
+                    bodies,
+                );
+                apply_world_upright_torque(
+                    self.rig.body(BoneId::Chest),
+                    arc_chest * Quat::from_rotation_x(0.42),
+                    12.0,
+                    0.92,
+                    300.0,
+                    0.90,
+                    dt,
+                    bodies,
+                );
+
+                // Arm push-up force ONLY active while hands are close to the floor
+                let l_hand_y = bodies.get(self.rig.body(BoneId::LeftHand)).map(|rb| rb.position().translation.y).unwrap_or(ground_y + 1.0);
+                let r_hand_y = bodies.get(self.rig.body(BoneId::RightHand)).map(|rb| rb.position().translation.y).unwrap_or(ground_y + 1.0);
+                let hand_contact = (((ground_y + 0.30 - l_hand_y.min(r_hand_y)) / 0.25).clamp(0.0, 1.0)).max(0.35);
+
+                if let Some(chest_rb) = bodies.get_mut(self.rig.body(BoneId::Chest)) {
+                    let cv = na_vec_to_glam(*chest_rb.linvel());
+                    if chest_pos.y - ground_y < 0.72 && cv.y < 0.55 {
+                        let up_push = ((255.0 - cv.y * 140.0) * hand_contact).clamp(0.0, 270.0);
+                        chest_rb.apply_impulse(glam_to_na_vec(Vec3::new(0.0, up_push, 0.0) * dt), true);
+                    }
+                }
+
+                if self.get_up_phase_time > 0.45
+                    && ((chest_pos.y - ground_y > 0.46 && torso_height_diff > 0.10)
+                        || self.get_up_phase_time > 1.05)
+                {
+                    self.get_up_phase = GetUpPhase::HalfKneelPlant;
+                    self.get_up_phase_time = 0.0;
+                }
+            }
+
+            GetUpPhase::HalfKneelPlant => {
+                self.get_up_stand = 0.0;
+                let blend = smoothstep(self.get_up_phase_time / 0.45);
+
+                // Combat-base half-kneel: one foot plants forward in front of pelvis, trailing leg behind
+                pose[BoneId::Spine as usize] = Quat::from_euler(EulerRot::YXZ, -0.14 * sign, 0.18, 0.0);
+                pose[BoneId::Chest as usize] = Quat::from_rotation_x(0.12);
+                pose[BoneId::Head as usize] = Quat::from_rotation_x(-0.18);
+
+                let (lead_thigh, lead_shin, lead_foot, trail_thigh, trail_shin, trail_foot) = if lead_left {
+                    (
+                        BoneId::LeftThigh,
+                        BoneId::LeftShin,
+                        BoneId::LeftFoot,
+                        BoneId::RightThigh,
+                        BoneId::RightShin,
+                        BoneId::RightFoot,
+                    )
+                } else {
+                    (
+                        BoneId::RightThigh,
+                        BoneId::RightShin,
+                        BoneId::RightFoot,
+                        BoneId::LeftThigh,
+                        BoneId::LeftShin,
+                        BoneId::LeftFoot,
+                    )
+                };
+
+                pose[lead_thigh as usize] = Quat::from_rotation_x(-1.38 * blend - 1.15 * (1.0 - blend));
+                pose[lead_shin as usize] = Quat::from_rotation_x(1.48 * blend + 1.95 * (1.0 - blend));
+                pose[lead_foot as usize] = Quat::from_rotation_x(-0.10);
+
+                pose[trail_thigh as usize] = Quat::from_rotation_x(-0.35 * blend - 1.10 * (1.0 - blend));
+                pose[trail_shin as usize] = Quat::from_rotation_x(1.62 * blend + 1.85 * (1.0 - blend));
+                pose[trail_foot as usize] = Quat::from_rotation_x(-0.60);
+
+                // Lead hand braces over front thigh/knee, trailing arm counterbalances slightly out
+                if lead_left {
+                    pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 0.75, 0.0, 1.15);
+                    pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(0.45);
+                    pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, -0.25, 0.0, -1.05);
+                    pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-0.55);
+                } else {
+                    pose[BoneId::RightUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, -0.75, 0.0, -1.15);
+                    pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-0.45);
+                    pose[BoneId::LeftUpperArm as usize] = Quat::from_euler(EulerRot::YXZ, 0.25, 0.0, 1.05);
+                    pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(0.55);
+                }
+
+                apply_world_upright_torque(
+                    self.rig.body(BoneId::Pelvis),
+                    arc_pelvis * Quat::from_rotation_x(0.16),
+                    13.0,
+                    0.92,
+                    340.0,
+                    0.90,
+                    dt,
+                    bodies,
+                );
+                apply_world_upright_torque(
+                    self.rig.body(BoneId::Chest),
+                    arc_chest * Quat::from_rotation_x(0.22),
+                    14.0,
+                    0.92,
+                    340.0,
+                    0.95,
+                    dt,
+                    bodies,
+                );
+
+                // Shift weight forward onto planted lead foot without levitating
+                let lead_foot_pos = if lead_left { lf_pos } else { rf_pos };
+                let shift_xz = Vec3::new(lead_foot_pos.x - sense.com.x, 0.0, lead_foot_pos.z - sense.com.z);
+                let vel_xz = Vec3::new(sense.com_vel.x, 0.0, sense.com_vel.z);
+                let shift_f = (shift_xz * 360.0 - vel_xz * 120.0).clamp_length_max(220.0);
+                if let Some(p) = bodies.get_mut(self.rig.body(BoneId::Pelvis)) {
+                    let pv = na_vec_to_glam(*p.linvel());
+                    let crouch_hold = if sense.pelvis_pos.y < ground_y + 0.50 && pv.y < 0.45 {
+                        180.0
+                    } else {
+                        0.0
+                    };
+                    p.apply_impulse(glam_to_na_vec(Vec3::new(shift_f.x * 0.6, crouch_hold, shift_f.z * 0.6) * dt), true);
+                }
+                if let Some(c) = bodies.get_mut(self.rig.body(BoneId::Chest)) {
+                    c.apply_impulse(glam_to_na_vec(Vec3::new(shift_f.x * 0.4, 90.0, shift_f.z * 0.4) * dt), true);
+                }
+
+                if self.get_up_phase_time >= 0.55
+                    && (sense.left_grounded || sense.right_grounded || self.get_up_phase_time >= 0.90)
+                {
+                    self.get_up_phase = GetUpPhase::DriveToStand;
+                    self.get_up_phase_time = 0.0;
+                    self.get_up_stand = 0.0;
+                }
+            }
+
+            GetUpPhase::DriveToStand => {
+                // Organic 1.5s S-curve drive: lead leg pushes up first, trailing leg steps in, torso & arms follow through
+                let raw = (self.get_up_phase_time / 1.50).clamp(0.0, 1.0);
+                let s = smoothstep(raw);
+                let sl = smoothstep((raw / 0.85).clamp(0.0, 1.0));
+                let st = smoothstep(((raw - 0.18) / 0.82).clamp(0.0, 1.0));
+                let step_arc = (st * std::f32::consts::PI).sin();
+                self.get_up_stand = s;
+
+                let (lead_thigh, lead_shin, lead_foot, trail_thigh, trail_shin, trail_foot) = if lead_left {
+                    (
+                        BoneId::LeftThigh,
+                        BoneId::LeftShin,
+                        BoneId::LeftFoot,
+                        BoneId::RightThigh,
+                        BoneId::RightShin,
+                        BoneId::RightFoot,
+                    )
+                } else {
+                    (
+                        BoneId::RightThigh,
+                        BoneId::RightShin,
+                        BoneId::RightFoot,
+                        BoneId::LeftThigh,
+                        BoneId::LeftShin,
+                        BoneId::LeftFoot,
+                    )
+                };
+
+                // Lead leg straightens from half-kneel push-off
+                pose[lead_thigh as usize] = Quat::from_rotation_x(-1.38 * (1.0 - sl) - 0.05 * sl);
+                pose[lead_shin as usize] = Quat::from_rotation_x(1.48 * (1.0 - sl) + 0.10 * sl);
+                pose[lead_foot as usize] = Quat::from_rotation_x(-0.10 * (1.0 - sl) - 0.05 * sl);
+
+                // Trailing leg pushes off toe, swings knee slightly forward mid-step, then plants cleanly
+                pose[trail_thigh as usize] =
+                    Quat::from_rotation_x(-0.35 * (1.0 - st) - 0.05 * st - 0.32 * step_arc);
+                pose[trail_shin as usize] =
+                    Quat::from_rotation_x(1.62 * (1.0 - st) + 0.10 * st + 0.30 * step_arc);
+                pose[trail_foot as usize] = Quat::from_rotation_x(-0.60 * (1.0 - st) - 0.05 * st);
+
+                // Torso uncoils behind leg drive, arms drop smoothly from forward brace to relaxed sides
+                let torso_lean = 0.20 * (1.0 - s * s);
+                let spine_twist = -0.14 * sign * (1.0 - s);
+                pose[BoneId::Spine as usize] = Quat::from_euler(EulerRot::YXZ, spine_twist, torso_lean * 0.5, 0.0);
+                pose[BoneId::Chest as usize] = Quat::from_rotation_x(torso_lean * 0.4);
+                pose[BoneId::Head as usize] = Quat::from_rotation_x(-0.14 * (1.0 - s) + 0.02 * s);
+
+                let stand_pose = default_standing_local_pose();
+                let arm_settle = s;
+                let brace_lu = Quat::from_euler(EulerRot::YXZ, if lead_left { 0.75 } else { 0.25 }, 0.0, 1.15);
+                let brace_ru = Quat::from_euler(EulerRot::YXZ, if lead_left { -0.25 } else { -0.75 }, 0.0, -1.15);
+                pose[BoneId::LeftUpperArm as usize] = brace_lu.slerp(stand_pose[BoneId::LeftUpperArm as usize], arm_settle);
+                pose[BoneId::RightUpperArm as usize] = brace_ru.slerp(stand_pose[BoneId::RightUpperArm as usize], arm_settle);
+                pose[BoneId::LeftForearm as usize] = Quat::from_rotation_y(0.45 * (1.0 - arm_settle) + 0.24 * arm_settle);
+                pose[BoneId::RightForearm as usize] = Quat::from_rotation_y(-0.45 * (1.0 - arm_settle) - 0.24 * arm_settle);
+
+                apply_world_upright_torque(
+                    self.rig.body(BoneId::Pelvis),
+                    arc_pelvis * Quat::from_rotation_x(torso_lean * 0.4),
+                    14.0,
+                    0.92,
+                    360.0,
+                    0.95,
+                    dt,
+                    bodies,
+                );
+                apply_world_upright_torque(
+                    self.rig.body(BoneId::Chest),
+                    arc_chest * Quat::from_rotation_x(torso_lean),
+                    15.0,
+                    0.92,
+                    340.0,
+                    0.95,
+                    dt,
+                    bodies,
+                );
+                apply_world_upright_torque(
+                    self.rig.body(BoneId::Head),
+                    arc_chest,
+                    14.0,
+                    0.90,
+                    110.0,
+                    0.90,
+                    dt,
+                    bodies,
+                );
+
+                // Weight shifts from planted lead foot -> midpoint between feet; vertical drive ONLY when grounded
+                let lead_foot_pos = if lead_left { lf_pos } else { rf_pos };
+                let anchor_base = lead_foot_pos.lerp(feet_center, st) - facing_rot * Vec3::new(0.0, 0.0, 0.025);
+                let com_err_xz = Vec3::new(anchor_base.x - sense.com.x, 0.0, anchor_base.z - sense.com.z);
+                let vel_xz = Vec3::new(sense.com_vel.x, 0.0, sense.com_vel.z);
+                let center_force = (com_err_xz * 650.0 - vel_xz * 140.0).clamp_length_max(320.0);
+
+                let target_pelvis_y = feet_center.y + 0.48 + 0.395 * sl;
+                let y_err = target_pelvis_y - sense.pelvis_pos.y;
+                let foot_grounded = sense.left_grounded || sense.right_grounded;
+                let lift_force = if foot_grounded && sense.com_vel.y < 0.60 {
+                    (self.rig.total_mass * 9.81 * 0.72 + y_err * 2100.0 - sense.com_vel.y * 280.0)
+                        .clamp(-100.0, 1020.0)
                 } else {
                     0.0
                 };
-                chest_rb.apply_impulse(
-                    glam_to_na_vec(Vec3::new(to_feet_xz.x * 110.0, up_assist, to_feet_xz.z * 110.0) * dt),
-                    true,
-                );
+
+                if let Some(p) = bodies.get_mut(self.rig.body(BoneId::Pelvis)) {
+                    p.apply_impulse(
+                        glam_to_na_vec(Vec3::new(center_force.x * 0.55, lift_force * 0.65, center_force.z * 0.55) * dt),
+                        true,
+                    );
+                }
+                if let Some(c) = bodies.get_mut(self.rig.body(BoneId::Chest)) {
+                    c.apply_impulse(
+                        glam_to_na_vec(Vec3::new(center_force.x * 0.45, lift_force * 0.35, center_force.z * 0.45) * dt),
+                        true,
+                    );
+                }
+
+                // If knocked back onto ground mid-rise, smoothly re-enter roll/pushup
+                if sense.pelvis_up_dot < 0.28 && self.get_up_phase_time > 0.35 {
+                    self.get_up_phase = if pelvis_fwd_y > 0.15 {
+                        GetUpPhase::RollToProne
+                    } else {
+                        GetUpPhase::HandsAndKnees
+                    };
+                    self.get_up_phase_time = 0.0;
+                    self.get_up_stand = 0.0;
+                }
             }
-            if let Some(pelvis_rb) = bodies.get_mut(self.rig.body(BoneId::Pelvis)) {
-                let pv = na_vec_to_glam(*pelvis_rb.linvel());
-                let lift = if sense.pelvis_ground_dist < 0.50 && torso_height_diff > 0.04 && pv.y < 0.65 {
-                    (200.0 - pv.y * 120.0).clamp(0.0, 220.0)
-                } else {
-                    0.0
-                };
-                pelvis_rb.apply_impulse(
-                    glam_to_na_vec(Vec3::new(to_feet_xz.x * 150.0, lift, to_feet_xz.z * 150.0) * dt),
-                    true,
-                );
-            }
-            return;
-        }
-
-        // Stage 3: Deep Squat -> Full Standing (natural heavy ~1.65s rise with upright torso)
-        self.get_up_stand = (self.get_up_stand + dt * 0.60).clamp(0.0, 1.0);
-        let extend = self.get_up_stand;
-
-        pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-1.05 * (1.0 - extend) - 0.05 * extend);
-        pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(1.85 * (1.0 - extend) + 0.10 * extend);
-        pose[BoneId::LeftFoot as usize] = Quat::from_rotation_x(-0.60 * (1.0 - extend) - 0.05 * extend);
-        pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-1.05 * (1.0 - extend) - 0.05 * extend);
-        pose[BoneId::RightShin as usize] = Quat::from_rotation_x(1.85 * (1.0 - extend) + 0.10 * extend);
-        pose[BoneId::RightFoot as usize] = Quat::from_rotation_x(-0.60 * (1.0 - extend) - 0.05 * extend);
-
-        apply_world_upright_torque(
-            self.rig.body(BoneId::Pelvis),
-            arc_pelvis,
-            14.0,
-            0.92,
-            360.0,
-            0.95,
-            dt,
-            bodies,
-        );
-        apply_world_upright_torque(
-            self.rig.body(BoneId::Chest),
-            arc_chest,
-            15.0,
-            0.92,
-            340.0,
-            0.95,
-            dt,
-            bodies,
-        );
-        apply_world_upright_torque(
-            self.rig.body(BoneId::Head),
-            arc_chest,
-            14.0,
-            0.90,
-            110.0,
-            0.90,
-            dt,
-            bodies,
-        );
-
-        let stance_anchor = feet_center - facing_rot * Vec3::new(0.0, 0.0, 0.025);
-        let com_err_xz = Vec3::new(stance_anchor.x - sense.com.x, 0.0, stance_anchor.z - sense.com.z);
-        let vel_xz = Vec3::new(sense.com_vel.x, 0.0, sense.com_vel.z);
-        let center_force = (com_err_xz * 650.0 - vel_xz * 140.0).clamp_length_max(320.0);
-
-        let target_pelvis_y = feet_center.y + 0.45 + 0.425 * extend;
-        let y_err = target_pelvis_y - sense.pelvis_pos.y;
-        let has_support = sense.left_grounded || sense.right_grounded || sense.pelvis_ground_dist < 0.85;
-        let lift_force = if has_support && sense.com_vel.y < 0.70 {
-            (self.rig.total_mass * 9.81 * 0.72 + y_err * 2200.0 - sense.com_vel.y * 260.0)
-                .clamp(-100.0, 1050.0)
-        } else {
-            0.0
-        };
-
-        if let Some(p) = bodies.get_mut(self.rig.body(BoneId::Pelvis)) {
-            p.apply_impulse(
-                glam_to_na_vec(Vec3::new(center_force.x * 0.55, lift_force * 0.65, center_force.z * 0.55) * dt),
-                true,
-            );
-        }
-        if let Some(c) = bodies.get_mut(self.rig.body(BoneId::Chest)) {
-            c.apply_impulse(
-                glam_to_na_vec(Vec3::new(center_force.x * 0.45, lift_force * 0.35, center_force.z * 0.45) * dt),
-                true,
-            );
         }
     }
 
