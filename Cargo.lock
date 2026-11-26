@@ -1425,6 +1425,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fengine-player"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "env_logger",
+ "fengine-core",
+ "fengine-math",
+ "fengine-rhi",
+ "fengine-scene",
+ "fengine-script",
+ "fengine-vfs",
+ "log",
+]
+
+[[package]]
 name = "fengine-rhi"
 version = "0.1.0"
 dependencies = [

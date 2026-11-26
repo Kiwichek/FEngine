@@ -10,6 +10,7 @@ members = [
     "crates/fengine-ui",
     "crates/fengine-core",
     "crates/fengine-editor",
+    "crates/fengine-player",
     "examples/sandbox",
 ]
 

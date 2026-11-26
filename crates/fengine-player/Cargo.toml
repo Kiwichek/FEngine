@@ -1,0 +1,19 @@
+[package]
+name = "fengine-player"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "fengine_player"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+fengine-core = { path = "../fengine-core" }
+fengine-math = { path = "../fengine-math" }
+fengine-rhi = { path = "../fengine-rhi" }
+fengine-scene = { path = "../fengine-scene" }
+fengine-script = { path = "../fengine-script" }
+fengine-vfs = { path = "../fengine-vfs" }
+egui = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }

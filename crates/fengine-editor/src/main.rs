@@ -1,5 +1,6 @@
 mod camera;
 mod commands;
+mod export;
 mod node_graph;
 mod panels;
 
@@ -23,6 +24,7 @@ use transform_gizmo_egui::prelude::*;
 
 use crate::camera::EditorCamera;
 use crate::commands::{CommandStack, EditorCommand};
+use crate::export::{show_export_dialog, ExportDialogState};
 use crate::node_graph::{create_default_snarl, show_node_graph_ui, GraphNode};
 use crate::panels::{
     show_asset_browser, show_audio_context, show_command_stack, show_inspector, show_message_log,
@@ -207,6 +209,7 @@ struct FEngineEditor {
     new_project_name: String,
     new_project_parent: PathBuf,
     recent_project: Option<PathBuf>,
+    export_dialog: ExportDialogState,
     commands: CommandStack,
     world_viewer: WorldViewerState,
     inspector: InspectorState,
@@ -256,6 +259,7 @@ impl FEngineEditor {
             new_project_name: "MyMobileGame".to_string(),
             new_project_parent: default_parent,
             recent_project: FEngineProject::load_recent_project(),
+            export_dialog: ExportDialogState::default(),
             commands: CommandStack::default(),
             world_viewer: WorldViewerState::default(),
             inspector: InspectorState::default(),
@@ -1392,6 +1396,10 @@ impl GameCallbacks for FEngineEditor {
                             ui.close();
                         }
                     }
+                    if ui.button("🚀 Export Game (Win / Android / iOS)...").clicked() {
+                        self.export_dialog.open = true;
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button("New Scene").clicked() {
                         *engine.scene = SceneWorld::new();
@@ -1621,6 +1629,12 @@ impl GameCallbacks for FEngineEditor {
                 self.show_project_hub = open;
             }
         }
+
+        let (proj_name, proj_root) = match &self.active_project {
+            Some(p) => (p.manifest.name.as_str(), p.root_dir.as_path()),
+            None => ("SandboxGame", self.vfs.project_root.as_path()),
+        };
+        show_export_dialog(&ctx, &mut self.export_dialog, proj_name, proj_root);
 
         // Main DockArea
         egui::CentralPanel::default()
