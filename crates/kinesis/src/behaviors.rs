@@ -137,7 +137,7 @@ pub struct KinesisDebugInfo {
 
 struct GrabConstraint {
     joint_handle: ImpulseJointHandle,
-    target_point: Vec3,
+    collider: ColliderHandle,
     held_secs: f32,
 }
 
@@ -173,6 +173,19 @@ impl Default for StepState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SupportContact {
+    collider: ColliderHandle,
+    point: Point<Real>,
+    normal: Vec3,
+}
+
+#[derive(Clone, Copy)]
+struct PalmAnchor {
+    collider: ColliderHandle,
+    local_point: Point<Real>,
+}
+
 struct EnvironmentSense {
     com: Vec3,
     com_vel: Vec3,
@@ -180,7 +193,7 @@ struct EnvironmentSense {
     support_center: Vec3,
     left_grounded: bool,
     right_grounded: bool,
-    hand_supported: [bool; 2],
+    palm_contacts: [Option<SupportContact>; 2],
     pelvis_pos: Vec3,
     pelvis_rot: Quat,
     pelvis_up_dot: f32,
@@ -201,6 +214,8 @@ pub struct KinesisCharacter {
     ground_still_timer: f32,
     knockdown_time: f32,
     previous_vertical_speed: f32,
+    feet_were_supported: bool,
+    landing_compression: f32,
     get_up_timer: f32,
     get_up_phase: GetUpPhase,
     get_up_phase_time: f32,
@@ -208,7 +223,7 @@ pub struct KinesisCharacter {
     get_up_stand: f32,
     palm_load_time: f32,
     transfer_time: f32,
-    palm_anchors: [Option<Vec3>; 2],
+    palm_anchors: [Option<PalmAnchor>; 2],
     grab_cooldown: f32,
     left_grab: Option<GrabConstraint>,
     right_grab: Option<GrabConstraint>,
@@ -242,6 +257,8 @@ impl KinesisCharacter {
             ground_still_timer: 0.0,
             knockdown_time: 0.0,
             previous_vertical_speed: 0.0,
+            feet_were_supported: false,
+            landing_compression: 0.0,
             get_up_timer: 0.0,
             get_up_phase: GetUpPhase::RollToProne,
             get_up_phase_time: 0.0,
@@ -505,7 +522,7 @@ impl KinesisCharacter {
                 self.apply_curl_and_writhe(&sense, &mut target_pose);
             }
             BehaviorState::GettingUp => {
-                self.apply_procedural_get_up(&sense, &mut target_pose, dt, bodies);
+                self.apply_procedural_get_up(&sense, &mut target_pose, dt, bodies, colliders, query_pipeline);
             }
             BehaviorState::Limp => {}
         }
@@ -584,30 +601,38 @@ impl KinesisCharacter {
 
         let exclude_self = |h: ColliderHandle, _c: &Collider| !self.rig.contains_collider(h);
         let filter = QueryFilter::new()
+            .groups(colliders[self.rig.collider(BoneId::Pelvis)].collision_groups())
             .exclude_sensors()
             .predicate(&exclude_self);
 
         // Probe the oriented collider so a planted toe or heel can carry weight.
         let supported = |bone| {
-            colliders.get(self.rig.collider(bone)).is_some_and(|col| {
+            colliders.get(self.rig.collider(bone)).and_then(|col| {
                 query_pipeline.cast_shape(
                     bodies, colliders, col.position(), &vector![0.0, -1.0, 0.0],
                     col.shape(), rapier3d::parry::query::ShapeCastOptions {
                         max_time_of_impact: 0.025,
                         ..Default::default()
                     }, filter,
-                ).is_some_and(|(_, hit)| hit.normal1.y > 0.5)
+                ).filter(|(_, hit)| hit.normal1.y > 0.5)
+                    .map(|(collider, hit)| SupportContact {
+                        collider,
+                        point: hit.witness1,
+                        normal: na_vec_to_glam(*hit.normal1),
+                    })
             })
         };
         let foot_position = |bone| bodies.get(self.rig.body(bone))
             .map(|rb| na_vec_to_glam(*rb.translation())).unwrap_or(pelvis_pos);
         let lf_pos = foot_position(BoneId::LeftFoot);
         let rf_pos = foot_position(BoneId::RightFoot);
-        let left_grounded = supported(BoneId::LeftFoot);
-        let right_grounded = supported(BoneId::RightFoot);
-        let hand_supported = [BoneId::LeftHand, BoneId::RightHand].map(|hand| {
-            self.state == BehaviorState::GettingUp && supported(hand)
-        });
+        let left_grounded = supported(BoneId::LeftFoot).is_some();
+        let right_grounded = supported(BoneId::RightFoot).is_some();
+        let palm_contacts = if self.state == BehaviorState::GettingUp {
+            [BoneId::LeftHand, BoneId::RightHand].map(supported)
+        } else {
+            [None; 2]
+        };
 
         let support_center = match (left_grounded, right_grounded) {
             (true, false) => lf_pos,
@@ -643,7 +668,7 @@ impl KinesisCharacter {
         );
 
         EnvironmentSense {
-            hand_supported,
+            palm_contacts,
             com,
             com_vel,
             capture_point,
@@ -666,6 +691,10 @@ impl KinesisCharacter {
     ) {
         let previous_vy = self.previous_vertical_speed;
         self.previous_vertical_speed = sense.com_vel.y;
+        let any_foot = sense.left_grounded || sense.right_grounded;
+        let touched_down = any_foot && !self.feet_were_supported;
+        self.feet_were_supported = any_foot;
+        self.landing_compression = (self.landing_compression - dt * 1.45).max(0.0);
         self.knockdown_time = (self.knockdown_time - dt).max(0.0);
         if self.config.preset == BehaviorPreset::Limp || self.config.muscle_strength <= 0.05 {
             self.release_grabs(joints);
@@ -678,14 +707,19 @@ impl KinesisCharacter {
             return;
         }
 
-        let any_foot = sense.left_grounded || sense.right_grounded;
         // Rapier may already have absorbed the landing impulse by the next tick.
         // Compare the last airborne velocity with contact or abrupt deceleration.
         let landing_speed = -previous_vy;
-        if self.state == BehaviorState::AirborneBrace && landing_speed > 4.4
-            && (any_foot || sense.com_vel.y - previous_vy > 1.8)
-        {
-            self.knockdown_time = self.knockdown_time.max((landing_speed * 0.20).min(2.4));
+        let body_impact = self.state == BehaviorState::AirborneBrace
+            && sense.com_vel.y - previous_vy > 1.8;
+        if touched_down || body_impact {
+            if landing_speed > 4.4 {
+                self.knockdown_time = self.knockdown_time.max((landing_speed * 0.20).min(2.4));
+                self.landing_compression = 0.0;
+            } else if touched_down && sense.pelvis_up_dot > 0.65 {
+                let compression = ((landing_speed - 0.65) / 3.3).clamp(0.0, 1.0);
+                self.landing_compression = self.landing_compression.max(compression);
+            }
         }
         if self.knockdown_time > 0.0 && (any_foot || sense.pelvis_ground_dist < 1.15) {
             self.state = BehaviorState::GroundedWrithe;
@@ -821,7 +855,7 @@ impl KinesisCharacter {
         let local_cp = yaw_rot.conjugate() * cp_delta;
 
         // Counter-lean torso subtly opposite velocity/drift to keep COM upright over support
-        let lean_pitch = (-local_cp.z * 0.14).clamp(-0.22, 0.22);
+        let lean_pitch = (-local_cp.z * 0.14).clamp(-0.22, 0.22) + self.landing_compression * 0.42;
         let lean_roll = (local_cp.x * 0.14).clamp(-0.22, 0.22);
         let target_pelvis_rot = yaw_rot * Quat::from_euler(EulerRot::YXZ, 0.0, lean_pitch * 0.3, lean_roll * 0.3);
         let target_chest_rot = yaw_rot * Quat::from_euler(EulerRot::YXZ, 0.0, lean_pitch * 0.5, lean_roll * 0.5);
@@ -890,7 +924,7 @@ impl KinesisCharacter {
             }
 
             // Anti-buckle vertical leg extension force (active whenever standing or recovering from stoop)
-            let target_pelvis_y = sense.support_center.y + 0.875;
+            let target_pelvis_y = sense.support_center.y + 0.875 - 0.24 * self.landing_compression;
             let y_err = target_pelvis_y - sense.pelvis_pos.y;
             let gravity_ff = self.rig.total_mass * 9.81 * 0.62;
             let step_scale = if self.step.stepping { 0.85 } else { 1.0 };
@@ -964,6 +998,19 @@ impl KinesisCharacter {
                 self.step.stepping = false;
             }
         }
+
+        // Yield at the loaded hip, knee and ankle together as the foot takes weight.
+        for (supported, thigh, shin, foot) in [
+            (sense.left_grounded, BoneId::LeftThigh, BoneId::LeftShin, BoneId::LeftFoot),
+            (sense.right_grounded, BoneId::RightThigh, BoneId::RightShin, BoneId::RightFoot),
+        ] {
+            if supported && self.landing_compression > 0.0 {
+                let bend = self.landing_compression;
+                pose[thigh as usize] *= Quat::from_rotation_x(-0.78 * bend);
+                pose[shin as usize] *= Quat::from_rotation_x(1.44 * bend);
+                pose[foot as usize] *= Quat::from_rotation_x(-0.66 * bend);
+            }
+        }
     }
 
     fn apply_airborne_brace(&self, sense: &EnvironmentSense, pose: &mut [Quat; BoneId::COUNT]) {
@@ -971,12 +1018,18 @@ impl KinesisCharacter {
         pose[BoneId::Head as usize] = Quat::from_rotation_x(0.45);
         pose[BoneId::Spine as usize] = Quat::from_rotation_x(0.25);
 
-        // Windmill legs slightly in air
-        let wm = (self.time * 9.0).sin() * 0.45;
-        pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(-0.45 + wm);
-        pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(0.85);
-        pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(-0.45 - wm);
-        pose[BoneId::RightShin as usize] = Quat::from_rotation_x(0.85);
+        // Bring the feet under the pelvis shortly before an upright touchdown.
+        let time_to_contact = (sense.pelvis_ground_dist - 0.9).max(0.0)
+            / (-sense.com_vel.y).max(0.1);
+        let prepare = (1.0 - time_to_contact / 0.32).clamp(0.0, 1.0)
+            * sense.pelvis_up_dot.clamp(0.0, 1.0);
+        let wm = (self.time * 9.0).sin() * 0.45 * (1.0 - prepare);
+        let hip = -0.45 + 0.27 * prepare;
+        let knee = 0.85 - 0.49 * prepare;
+        pose[BoneId::LeftThigh as usize] = Quat::from_rotation_x(hip + wm);
+        pose[BoneId::RightThigh as usize] = Quat::from_rotation_x(hip - wm);
+        pose[BoneId::LeftShin as usize] = Quat::from_rotation_x(knee);
+        pose[BoneId::RightShin as usize] = Quat::from_rotation_x(knee);
 
         // Reach arms toward predicted ground impact point (Brace for Impact!)
         if let Some(impact) = sense.predicted_impact {
@@ -1035,104 +1088,96 @@ impl KinesisCharacter {
             .map(|rb| na_rot_to_glam(*rb.rotation()))
             .unwrap_or(sense.pelvis_rot);
 
-        let mut timed_out_or_recovered = false;
+        let chest = &bodies[self.rig.body(BoneId::Chest)];
+        let chest_pos = na_vec_to_glam(*chest.translation());
+        let mut released = false;
         let mut process_hand = |hand_bone: BoneId,
                                 upper_bone: BoneId,
                                 lower_bone: BoneId,
                                 rest_dir: Vec3,
                                 grab_slot: &mut Option<GrabConstraint>,
                                 target_out: &mut Option<Vec3>| {
-            if let Some(g) = grab_slot.as_mut() {
-                g.held_secs += dt;
-                *target_out = Some(g.target_point);
+            let shoulder = chest_pos + chest_rot * Vec3::new(rest_dir.x * 0.18, 0.07, 0.0);
+            let hand_handle = self.rig.body(hand_bone);
+            let hand = &bodies[hand_handle];
+            let palm = &colliders[self.rig.collider(hand_bone)];
+            let hand_pos = na_vec_to_glam(*hand.translation());
 
-                // Keep arm reaching naturally along held anchor rather than fighting rest pose
-                let shoulder_pos = bodies
-                    .get(self.rig.body(upper_bone))
-                    .map(|rb| na_vec_to_glam(rb.position().translation.vector))
-                    .unwrap_or(sense.pelvis_pos);
-                let (u_rot, l_rot) =
-                    solve_two_bone_arm_ik(shoulder_pos, g.target_point, 0.26, 0.24, rest_dir, Vec3::Y);
-                pose[upper_bone as usize] = chest_rot.conjugate() * u_rot;
-                pose[lower_bone as usize] = u_rot.conjugate() * l_rot;
-
-                let feet_ok_and_upright = (sense.left_grounded || sense.right_grounded)
-                    && sense.pelvis_up_dot > 0.72
-                    && g.held_secs > 0.6;
-                if g.held_secs > self.config.grab_max_hold_secs || feet_ok_and_upright {
-                    timed_out_or_recovered = true;
+            let target = if let Some(grip) = grab_slot {
+                grip.held_secs += dt;
+                let anchor = joints.get(grip.joint_handle).and_then(|joint| {
+                    let support = bodies.get(joint.body2)?;
+                    let collider = colliders.get(grip.collider)?;
+                    if collider.parent() != Some(joint.body2) || collider.is_sensor() {
+                        return None;
+                    }
+                    Some(na_point_to_glam(support.position() * joint.data.local_anchor2()))
+                });
+                let standing = (sense.left_grounded || sense.right_grounded)
+                    && sense.pelvis_up_dot > 0.72 && grip.held_secs > 0.6;
+                match anchor {
+                    Some(pt) if self.config.grab_enabled && !standing
+                        && grip.held_secs < self.config.grab_max_hold_secs
+                        && pt.distance(hand_pos) < 0.24 => pt,
+                    _ => {
+                        joints.remove(grip.joint_handle, true);
+                        *grab_slot = None;
+                        released = true;
+                        return;
+                    }
                 }
-                return;
-            }
-            if self.grab_cooldown > 0.0 {
-                return;
-            }
-
-            let hand_pos = bodies
-                .get(self.rig.body(hand_bone))
-                .map(|rb| na_vec_to_glam(rb.position().translation.vector))
-                .unwrap_or(sense.pelvis_pos);
-
-            let sphere = Ball::new(self.config.grab_radius);
-            let mut best: Option<(ColliderHandle, RigidBodyHandle, Vec3, f32)> = None;
-
-            query_pipeline.intersections_with_shape(
-                bodies,
-                colliders,
-                &Isometry::translation(hand_pos.x, hand_pos.y, hand_pos.z),
-                &sphere,
-                filter,
-                |col_handle| {
-                    if let Some(co) = colliders.get(col_handle) {
-                        if let Some(parent_rb) = co.parent() {
-                            let proj = co.shape().project_point(
-                                co.position(),
-                                &point![hand_pos.x, hand_pos.y, hand_pos.z],
-                                true,
+            } else {
+                if self.grab_cooldown > 0.0 || !self.config.grab_enabled || self.config.grab_radius <= 0.0 {
+                    return;
+                }
+                let mut best: Option<(ColliderHandle, RigidBodyHandle, Vec3, f32)> = None;
+                query_pipeline.intersections_with_shape(
+                    bodies, colliders, &Isometry::translation(hand_pos.x, hand_pos.y, hand_pos.z),
+                    &Ball::new(self.config.grab_radius), filter.groups(palm.collision_groups()),
+                    |handle| {
+                        let collider = &colliders[handle];
+                        if let Some(body) = collider.parent() {
+                            let proj = collider.shape().project_point(
+                                collider.position(), &point![hand_pos.x, hand_pos.y, hand_pos.z], false,
                             );
                             let p = na_point_to_glam(proj.point);
-                            // Ignore flat floor beneath feet; look for rails/ledges/props above ankle height
                             if p.y > sense.support_center.y + 0.35 {
-                                let d = p.distance(hand_pos);
-                                if best.as_ref().map_or(true, |b| d < b.3) {
-                                    best = Some((col_handle, parent_rb, p, d));
+                                if let Some(pt) = graspable_rim(collider, p, hand_pos, chest_rot * rest_dir) {
+                                    let distance = pt.distance(hand_pos);
+                                    if pt.distance(shoulder) < 0.65 && best.as_ref().map_or(true, |b| distance < b.3) {
+                                        best = Some((handle, body, pt, distance));
+                                    }
                                 }
                             }
                         }
-                    }
-                    true
-                },
-            );
-
-            if let Some((_, target_rb, target_pt, dist)) = best {
-                *target_out = Some(target_pt);
-                let shoulder_pos = bodies
-                    .get(self.rig.body(upper_bone))
-                    .map(|rb| na_vec_to_glam(rb.position().translation.vector))
-                    .unwrap_or(sense.pelvis_pos);
-
-                let (u_rot, l_rot) =
-                    solve_two_bone_arm_ik(shoulder_pos, target_pt, 0.26, 0.24, rest_dir, Vec3::Y);
-                pose[upper_bone as usize] = chest_rot.conjugate() * u_rot;
-                pose[lower_bone as usize] = u_rot.conjugate() * l_rot;
-
-                if dist < 0.24 {
-                    if let Some(tb) = bodies.get(target_rb) {
-                        let local_anchor_target =
-                            tb.position().inverse_transform_point(&point![target_pt.x, target_pt.y, target_pt.z]);
-                        let mut j = GenericJoint::new(JointAxesMask::LOCKED_SPHERICAL_AXES);
-                        j.set_contacts_enabled(false);
-                        j.set_local_anchor1(point![0.0, 0.0, 0.0]);
-                        j.set_local_anchor2(local_anchor_target);
-                        let jh = joints.insert(self.rig.body(hand_bone), target_rb, j, true);
-                        *grab_slot = Some(GrabConstraint {
-                            joint_handle: jh,
-                            target_point: target_pt,
-                            held_secs: 0.0,
-                        });
-                    }
+                        true
+                    },
+                );
+                let Some((handle, support_handle, pt, _)) = best else { return; };
+                let support = &bodies[support_handle];
+                let surface_point = point![pt.x, pt.y, pt.z];
+                let palm_point = palm.shape().project_point(palm.position(), &surface_point, true).point;
+                let relative_speed = (hand.velocity_at_point(&palm_point)
+                    - support.velocity_at_point(&surface_point)).norm();
+                // Let the wrist reach the rim before closing. Matching anchors avoid a positional snap.
+                if (palm_point - surface_point).norm() < 0.05 && relative_speed < 4.5 {
+                    let mut joint = GenericJoint::new(JointAxesMask::LOCKED_SPHERICAL_AXES);
+                    joint.set_contacts_enabled(false);
+                    joint.set_local_anchor1(hand.position().inverse_transform_point(&surface_point));
+                    joint.set_local_anchor2(support.position().inverse_transform_point(&surface_point));
+                    *grab_slot = Some(GrabConstraint {
+                        joint_handle: joints.insert(hand_handle, support_handle, joint, true),
+                        collider: handle,
+                        held_secs: 0.0,
+                    });
                 }
-            }
+                pt
+            };
+            *target_out = Some(target);
+            let pole = chest_rot * (rest_dir - Vec3::Z);
+            let (upper, lower) = solve_two_bone_arm_ik(shoulder, target, 0.27, 0.33, rest_dir, pole);
+            pose[upper_bone as usize] = chest_rot.conjugate() * upper;
+            pose[lower_bone as usize] = upper.conjugate() * lower;
         };
 
         process_hand(
@@ -1152,11 +1197,8 @@ impl KinesisCharacter {
             &mut out_targets[1],
         );
 
-        if timed_out_or_recovered {
-            // Release all grabs with cooldown so character doesn't re-grab the same rail next frame
-            self.release_grabs(joints);
+        if released {
             self.grab_cooldown = 2.6;
-            out_targets = [None, None];
         }
 
         out_targets
@@ -1186,7 +1228,7 @@ impl KinesisCharacter {
     fn brace_palms(
         &mut self, sense: &EnvironmentSense, pose: &mut [Quat; BoneId::COUNT],
         bodies: &mut RigidBodySet, chest_pos: Vec3, chest_rot: Quat, facing_rot: Quat,
-        ground_y: f32, push: f32, dt: f32,
+        colliders: &ColliderSet, query_pipeline: &QueryPipeline, push: f32, dt: f32,
     ) {
         // Ground-anchored 2-bone arm IK: plant hands onto the floor to push torso up
         let up = chest_rot * Vec3::Y;
@@ -1199,10 +1241,13 @@ impl KinesisCharacter {
         let right_xz = Vec3::Y.cross(fwd_xz).normalize_or_zero();
         let chest_inv = chest_rot.conjugate();
 
-        let planted = sense.hand_supported.iter().filter(|&&contact| contact).count();
+        let planted = sense.palm_contacts.iter().flatten().count();
         let chest_vy = bodies[self.rig.body(BoneId::Chest)].linvel().y;
-        let arm_force = ((ground_y + 0.55 - chest_pos.y) * 1200.0 - chest_vy * 140.0)
-            .clamp(0.0, 380.0) * push / planted.max(1) as f32;
+        let exclude_self = |h: ColliderHandle, _: &Collider| !self.rig.contains_collider(h);
+        let filter = QueryFilter::new()
+            .groups(colliders[self.rig.collider(BoneId::Pelvis)].collision_groups())
+            .exclude_sensors()
+            .predicate(&exclude_self);
         for (index, (upper, forearm, hand, side)) in [
             (BoneId::LeftUpperArm, BoneId::LeftForearm, BoneId::LeftHand, -1.0),
             (BoneId::RightUpperArm, BoneId::RightForearm, BoneId::RightHand, 1.0),
@@ -1210,23 +1255,44 @@ impl KinesisCharacter {
             let shoulder = chest_pos + chest_rot * Vec3::new(side * 0.18, 0.07, 0.0);
             let palm = &bodies[self.rig.body(hand)];
             let palm_pos = na_vec_to_glam(*palm.translation());
-            let mut target = shoulder + fwd_xz * 0.13 + right_xz * (side * 0.04);
-            if sense.hand_supported[index] {
-                target = *self.palm_anchors[index].get_or_insert(palm_pos);
+            let clearance = self.rig.specs[hand as usize].half_extents.y;
+            let (target, normal, surface_velocity, load) = if let Some(contact) = sense.palm_contacts[index] {
+                let surface = &colliders[contact.collider];
+                let anchor = self.palm_anchors[index]
+                    .filter(|anchor| anchor.collider == contact.collider)
+                    .unwrap_or_else(|| PalmAnchor {
+                        collider: contact.collider,
+                        local_point: surface.position().inverse_transform_point(&contact.point),
+                    });
+                self.palm_anchors[index] = Some(anchor);
+                let point = surface.position() * anchor.local_point;
+                let velocity = surface.parent().and_then(|parent| bodies.get(parent))
+                    .map_or(Vec3::ZERO, |rb| na_vec_to_glam(rb.velocity_at_point(&point)));
+                let target = na_point_to_glam(point) + contact.normal * clearance;
+                let load = ((point.y + 0.55 - chest_pos.y) * 1200.0 - (chest_vy - velocity.y) * 140.0)
+                    .clamp(0.0, 380.0) * push / planted as f32;
+                (target, contact.normal, velocity, load)
             } else {
                 self.palm_anchors[index] = None;
-            }
-            target.y = ground_y + self.rig.specs[hand as usize].half_extents.y;
+                let reach = shoulder + fwd_xz * 0.13 + right_xz * (side * 0.04);
+                let ray = Ray::new(point![reach.x, reach.y + 0.15, reach.z], -Vector::y());
+                let Some((_, hit)) = query_pipeline.cast_ray_and_get_normal(
+                    bodies, colliders, &ray, 0.80, false, filter,
+                ) else { continue };
+                if hit.normal.y <= 0.5 { continue; }
+                let normal = na_vec_to_glam(hit.normal);
+                let target = na_point_to_glam(ray.point_at(hit.time_of_impact)) + normal * clearance;
+                (target, normal, Vec3::ZERO, 0.0)
+            };
             let pole = right_xz * side - fwd_xz;
             let (u, f) = solve_two_bone_arm_ik(shoulder, target, 0.27, 0.33, Vec3::X * side, pole);
             pose[upper as usize] = chest_inv * u;
             pose[forearm as usize] = u.conjugate() * f;
-            pose[hand as usize] = f.conjugate() * facing_rot;
+            pose[hand as usize] = f.conjugate() * Quat::from_rotation_arc(Vec3::Y, normal) * facing_rot;
 
             // Internal arm effort: the floor reacts to the palm pressing down.
-            let reach = (target - palm_pos) * 380.0 - na_vec_to_glam(*palm.linvel()) * 18.0;
-            let load = if sense.hand_supported[index] { arm_force } else { 0.0 };
-            let impulse = glam_to_na_vec((reach.clamp_length_max(75.0) - Vec3::Y * load) * dt);
+            let reach = (target - palm_pos) * 380.0 + (surface_velocity - na_vec_to_glam(*palm.linvel())) * 18.0;
+            let impulse = glam_to_na_vec((reach.clamp_length_max(75.0) - normal * load) * dt);
             bodies[self.rig.body(hand)].apply_impulse(impulse, true);
             bodies[self.rig.body(BoneId::Chest)].apply_impulse(-impulse, true);
         }
@@ -1238,6 +1304,8 @@ impl KinesisCharacter {
         pose: &mut [Quat; BoneId::COUNT],
         dt: f32,
         bodies: &mut RigidBodySet,
+        colliders: &ColliderSet,
+        query_pipeline: &QueryPipeline,
     ) {
         self.get_up_phase_time += dt;
 
@@ -1368,9 +1436,12 @@ impl KinesisCharacter {
                     pose[BoneId::LeftFoot as usize] = Quat::from_rotation_x(-0.55);
                 }
 
-                let planted = sense.hand_supported.contains(&true);
+                let planted = sense.palm_contacts.iter().any(Option::is_some);
                 let push = smoothstep(self.palm_load_time / 0.42);
-                self.brace_palms(sense, pose, bodies, chest_pos, chest_rot, facing_rot, ground_y, push, dt);
+                self.brace_palms(
+                    sense, pose, bodies, chest_pos, chest_rot, facing_rot,
+                    colliders, query_pipeline, push, dt,
+                );
                 if planted {
                     self.palm_load_time += dt;
                 } else {
@@ -1402,6 +1473,10 @@ impl KinesisCharacter {
                 if planted && self.palm_load_time >= 0.65
                     && chest_pos.y - ground_y > 0.33 && torso_height_diff > 0.08
                 {
+                    // Transfer onto the foot already carrying weight where possible.
+                    if sense.left_grounded != sense.right_grounded {
+                        self.get_up_lead_left = sense.left_grounded;
+                    }
                     self.transfer_time = 0.0;
                     self.get_up_phase = GetUpPhase::HalfKneelPlant;
                     self.get_up_phase_time = 0.0;
@@ -1446,7 +1521,11 @@ impl KinesisCharacter {
                 pose[trail_foot as usize] = Quat::from_rotation_x(-0.60);
 
                 // Maintain the palm plant while the lead leg moves under the hips.
-                self.brace_palms(sense, pose, bodies, chest_pos, chest_rot, facing_rot, ground_y, 1.0, dt);
+                let remaining_palm_load = 1.0 - 0.55 * smoothstep(self.transfer_time / 0.30);
+                self.brace_palms(
+                    sense, pose, bodies, chest_pos, chest_rot, facing_rot,
+                    colliders, query_pipeline, remaining_palm_load, dt,
+                );
                 apply_world_upright_torque(
                     self.rig.body(BoneId::Pelvis),
                     arc_pelvis * Quat::from_rotation_x(0.65),
@@ -1472,7 +1551,7 @@ impl KinesisCharacter {
                 let lead_foot_pos = if lead_left { lf_pos } else { rf_pos };
                 let shift_xz = Vec3::new(lead_foot_pos.x - sense.com.x, 0.0, lead_foot_pos.z - sense.com.z);
                 let vel_xz = Vec3::new(sense.com_vel.x, 0.0, sense.com_vel.z);
-                let foot_supported = sense.left_grounded || sense.right_grounded;
+                let foot_supported = if lead_left { sense.left_grounded } else { sense.right_grounded };
                 if foot_supported {
                     let shift_f = (shift_xz * 360.0 - vel_xz * 120.0).clamp_length_max(220.0);
                     if let Some(pelvis) = bodies.get_mut(self.rig.body(BoneId::Pelvis)) {
@@ -1490,7 +1569,7 @@ impl KinesisCharacter {
                     }
                 }
 
-                if foot_supported && sense.hand_supported.contains(&true) {
+                if foot_supported && sense.palm_contacts.iter().any(Option::is_some) {
                     self.transfer_time += dt;
                 } else {
                     self.transfer_time = 0.0;
@@ -1698,6 +1777,27 @@ impl KinesisCharacter {
             }
         }
     }
+}
+
+// Find a top surface with enough clearance beyond its rim for the fingers to curl over it.
+fn graspable_rim(collider: &Collider, nearest: Vec3, hand: Vec3, outward_arm: Vec3) -> Option<Vec3> {
+    let mut inward = nearest - hand;
+    inward.y = 0.0;
+    if inward.length_squared() < 1e-5 {
+        inward = Vec3::new(outward_arm.x, 0.0, outward_arm.z);
+    }
+    let inward = inward.normalize_or_zero();
+    let probe = |pos: Vec3| {
+        let origin = point![pos.x, nearest.y + 0.14, pos.z];
+        let ray = Ray::new(origin, vector![0.0, -1.0, 0.0]);
+        collider.shape().cast_ray_and_get_normal(collider.position(), &ray, 0.24, true)
+            .filter(|hit| hit.time_of_impact > 0.0 && hit.normal.y > 0.45)
+            .map(|hit| na_point_to_glam(ray.point_at(hit.time_of_impact)))
+    };
+    let top = probe(nearest + inward * 0.01)?;
+    let open_edge = [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z].into_iter()
+        .any(|dir| probe(top + dir * 0.12).is_none());
+    open_edge.then_some(top)
 }
 
 /// Default natural standing joint-local rotations relative to parent rest frames.

@@ -413,36 +413,30 @@ impl SceneWorld {
     /// Steps Rapier3D physics + Kinesis active ragdolls and syncs transforms back to scene nodes.
     pub fn step_physics(&mut self, dt: f32) {
         let clamped_dt = dt.clamp(1.0 / 240.0, 1.0 / 15.0);
-        self.integration_parameters.dt = clamped_dt;
         self.query_pipeline.update(&self.collider_set);
-
-        for ch in self.ragdolls.values_mut() {
-            ch.step(
-                clamped_dt,
-                &mut self.rigid_body_set,
-                &self.collider_set,
-                &mut self.impulse_joint_set,
-                &self.query_pipeline,
-            );
+        // Resolve hand and foot contacts between controller ticks, including at low render rates.
+        let substeps = if self.ragdolls.is_empty() {
+            1
+        } else {
+            (clamped_dt * 60.0).ceil() as u32
+        };
+        if substeps == 1 {
+            self.advance_physics(clamped_dt);
+        } else {
+            // A position-driven platform's requested pose is its end-of-frame pose.
+            let moving_platforms: Vec<_> = self.rigid_body_set.iter()
+                .filter(|(_, rb)| rb.body_type() == RigidBodyType::KinematicPositionBased
+                    && rb.position() != rb.next_position())
+                .map(|(handle, rb)| (handle, *rb.position(), *rb.next_position()))
+                .collect();
+            for i in 1..=substeps {
+                for (handle, start, target) in &moving_platforms {
+                    let pose = start.lerp_slerp(target, i as f32 / substeps as f32);
+                    self.rigid_body_set[*handle].set_next_kinematic_position(pose);
+                }
+                self.advance_physics(clamped_dt / substeps as f32);
+            }
         }
-
-        self.physics_pipeline.step(
-            &self.gravity,
-            &self.integration_parameters,
-            &mut self.island_manager,
-            &mut self.broad_phase,
-            &mut self.narrow_phase,
-            &mut self.rigid_body_set,
-            &mut self.collider_set,
-            &mut self.impulse_joint_set,
-            &mut self.multibody_joint_set,
-            &mut self.ccd_solver,
-            None,
-            &(),
-            &(),
-        );
-
-        self.query_pipeline.update(&self.collider_set);
 
         for (id, node) in self.nodes.iter_mut() {
             if let Some(ch) = self.ragdolls.get(&id) {
@@ -463,6 +457,36 @@ impl SceneWorld {
                 }
             }
         }
+    }
+
+    fn advance_physics(&mut self, dt: f32) {
+        self.integration_parameters.dt = dt;
+
+        for ch in self.ragdolls.values_mut() {
+            ch.step(
+                dt,
+                &mut self.rigid_body_set,
+                &self.collider_set,
+                &mut self.impulse_joint_set,
+                &self.query_pipeline,
+            );
+        }
+
+        self.physics_pipeline.step(
+            &self.gravity,
+            &self.integration_parameters,
+            &mut self.island_manager,
+            &mut self.broad_phase,
+            &mut self.narrow_phase,
+            &mut self.rigid_body_set,
+            &mut self.collider_set,
+            &mut self.impulse_joint_set,
+            &mut self.multibody_joint_set,
+            &mut self.ccd_solver,
+            Some(&mut self.query_pipeline),
+            &(),
+            &(),
+        );
     }
 
     /// Raycasts against Rapier3D colliders and identifies any hit Kinesis active ragdoll bone.
@@ -755,6 +779,29 @@ impl Default for SceneWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ragdoll_and_moving_platform_advance_at_physics_rate() {
+        let mut world = SceneWorld::new();
+        let actor = world.spawn_node("Actor", None);
+        world.nodes[actor].ragdoll = Some(RagdollComponent::default());
+        world.nodes[actor].transform.translation.y = 3.0;
+        let platform = world.spawn_node("Platform", None);
+        world.nodes[platform].physics = Some(PhysicsComponent {
+            body_type: PhysicsBodyType::Kinematic,
+            ..Default::default()
+        });
+        world.rebuild_physics();
+
+        let h = world.nodes[platform].rigid_body.unwrap();
+        let frame_dt = 1.0 / 15.0;
+        world.rigid_body_set[h].set_next_kinematic_translation(vector![frame_dt, 0.0, 0.0]);
+        world.step_physics(frame_dt);
+        assert!((world.rigid_body_set[h].translation().x - frame_dt).abs() < 1e-5);
+        assert!((world.rigid_body_set[h].linvel().x - 1.0).abs() < 1e-4);
+        assert!((world.ragdolls[&actor].time - frame_dt).abs() < 1e-5);
+        assert!(world.integration_parameters.dt <= 1.0 / 60.0);
+    }
 
     #[test]
     fn test_scene_ragdoll_snapshot_raycast_and_step() {
