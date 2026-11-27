@@ -534,3 +534,89 @@ fn test_drunk_preset_staggers_without_exploding() {
     let pelvis_y = world.bodies.get(ch.rig.body(BoneId::Pelvis)).unwrap().position().translation.y;
     assert!(pelvis_y.is_finite() && pelvis_y > 0.25 && pelvis_y < 1.5);
 }
+
+#[test]
+fn test_getup_from_rest_on_floor() {
+    for angle in [std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2] {
+        let mut world = TestWorld::new();
+        let mut ch = KinesisCharacter::spawn(
+            Vec3::ZERO, 0.0, KinesisConfig::default(), &mut world.bodies,
+            &mut world.colliders, &mut world.impulse_joints,
+        );
+        let roll = Rotation::from_axis_angle(&Vector::x_axis(), angle);
+        for bone in BoneId::ALL {
+            let body = &mut world.bodies[ch.rig.body(bone)];
+            let mut pose = *body.position();
+            pose.translation.vector = roll * pose.translation.vector + vector![0.0, 0.16, 0.0];
+            pose.rotation = roll * pose.rotation;
+            body.set_position(pose, true);
+        }
+        world.step_character(&mut ch, 20);
+        ch.force_get_up();
+        let mut loaded_frames = 0;
+        let mut longest_load = 0;
+        let mut lowest_supported_chest = f32::MAX;
+        let mut supported_rise = 0.0_f32;
+        let mut stable_frames = 0;
+        for _ in 0..480 {
+            world.step_character(&mut ch, 1);
+            let pelvis = &world.bodies[ch.rig.body(BoneId::Pelvis)];
+            let palm_impulse: f32 = [BoneId::LeftHand, BoneId::RightHand].into_iter()
+                .flat_map(|hand| world.narrow_phase.contact_pairs_with(ch.rig.collider(hand)))
+                .map(ContactPair::total_impulse_magnitude)
+                .sum();
+            if ch.state == BehaviorState::GettingUp && palm_impulse * 60.0 > ch.rig.total_mass * 9.81 * 0.12 {
+                loaded_frames += 1;
+                longest_load = longest_load.max(loaded_frames);
+                let chest_y = world.bodies[ch.rig.body(BoneId::Chest)].translation().y;
+                lowest_supported_chest = lowest_supported_chest.min(chest_y);
+                supported_rise = supported_rise.max(chest_y - lowest_supported_chest);
+            } else {
+                loaded_frames = 0;
+                lowest_supported_chest = f32::MAX;
+            }
+            assert!(pelvis.translation().y < 1.05, "pelvis overshot standing height");
+            if ch.state == BehaviorState::BalancedStanding && pelvis.translation().y > 0.75 {
+                stable_frames += 1;
+                if stable_frames == 30 { break; }
+            } else {
+                stable_frames = 0;
+            }
+        }
+        assert!(longest_load >= 30 && supported_rise > 0.12,
+            "angle {angle}, consecutive loaded frames {longest_load}, supported chest rise {supported_rise}");
+        assert_eq!(stable_frames, 30, "angle {angle}, final state {:?}", ch.state);
+    }
+}
+
+#[test]
+fn impact_severity_controls_whether_the_character_falls() {
+    for (height, hit, should_fall) in [
+        (0.20, None, false),
+        (4.0, None, true),
+        (12.0, None, true),
+        (0.0, Some((BoneId::Chest, 12.0)), false),
+        (0.0, Some((BoneId::Chest, 55.0)), true),
+        (0.0, Some((BoneId::LeftShin, 48.0)), true),
+    ] {
+        let mut world = TestWorld::new();
+        let mut ch = KinesisCharacter::spawn(
+            Vec3::Y * height, 0.0, KinesisConfig::default(), &mut world.bodies,
+            &mut world.colliders, &mut world.impulse_joints,
+        );
+        if let Some((bone, strength)) = hit {
+            world.step_character(&mut ch, 30);
+            let pos = world.bodies[ch.rig.body(bone)].translation();
+            ch.apply_hit_impulse(bone, Vec3::Z * strength, Vec3::new(pos.x, pos.y, pos.z), &mut world.bodies);
+        }
+        let mut fallen_frames = 0;
+        for _ in 0..240 {
+            world.step_character(&mut ch, 1);
+            let chest = &world.bodies[ch.rig.body(BoneId::Chest)];
+            if ch.state == BehaviorState::GroundedWrithe && chest.translation().y < 0.55 {
+                fallen_frames += 1;
+            }
+        }
+        assert_eq!(fallen_frames >= 15, should_fall, "height {height}, hit {hit:?}, floor frames {fallen_frames}");
+    }
+}
