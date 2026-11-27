@@ -1,8 +1,11 @@
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use egui::{Color32, RichText};
-use fengine_vfs::project::PROJECT_FILE_NAME;
+use fengine_vfs::project::{FEngineProject, PROJECT_FILE_NAME};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportTarget {
@@ -11,26 +14,44 @@ pub enum ExportTarget {
     IosIphone,
 }
 
+#[derive(Default)]
+struct ExportWorkerState {
+    in_progress: bool,
+    logs: Vec<String>,
+    finished_ok: Option<bool>,
+    last_output_dir: Option<PathBuf>,
+}
+
+impl ExportWorkerState {
+    fn push_log(&mut self, msg: impl Into<String>) {
+        self.logs.push(msg.into());
+        if self.logs.len() > 300 {
+            let excess = self.logs.len() - 300;
+            self.logs.drain(0..excess);
+        }
+    }
+}
+
 pub struct ExportDialogState {
     pub open: bool,
     pub target: ExportTarget,
     pub output_dir: PathBuf,
     pub release_build: bool,
     pub bundle_id: String,
-    pub status_log: Vec<String>,
+    worker: Arc<Mutex<ExportWorkerState>>,
 }
 
 impl Default for ExportDialogState {
     fn default() -> Self {
+        let base_dir = find_workspace_root()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         Self {
             open: false,
             target: ExportTarget::Windows,
-            output_dir: std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join("exports"),
+            output_dir: base_dir.join("exports"),
             release_build: true,
             bundle_id: "com.fengine.game".to_string(),
-            status_log: Vec::new(),
+            worker: Arc::new(Mutex::new(ExportWorkerState::default())),
         }
     }
 }
@@ -40,9 +61,25 @@ pub fn show_export_dialog(
     state: &mut ExportDialogState,
     project_name: &str,
     project_root: &Path,
+    has_active_project: bool,
+    sandbox_scene_json: Option<&str>,
 ) {
     if !state.open {
         return;
+    }
+
+    let (is_running, finished_ok, logs_snapshot, last_out) = {
+        let g = state.worker.lock().unwrap();
+        (
+            g.in_progress,
+            g.finished_ok,
+            g.logs.clone(),
+            g.last_output_dir.clone(),
+        )
+    };
+
+    if is_running {
+        ctx.request_repaint_after(Duration::from_millis(80));
     }
 
     let mut keep_open = state.open;
@@ -51,46 +88,52 @@ pub fn show_export_dialog(
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(520.0)
+        .default_width(540.0)
         .show(ctx, |ui| {
             ui.heading(format!("Project: {project_name}"));
             ui.label(
-                RichText::new(format!("Source: {}", project_root.display()))
-                    .small()
-                    .color(Color32::GRAY),
+                RichText::new(format!(
+                    "Source: {}{}",
+                    project_root.display(),
+                    if has_active_project { "" } else { " (Sandbox active scene)" }
+                ))
+                .small()
+                .color(Color32::GRAY),
             );
             ui.separator();
 
-            ui.horizontal(|ui| {
-                ui.label("Platform:");
-                ui.selectable_value(&mut state.target, ExportTarget::Windows, "🪟 Windows (.exe)");
-                ui.selectable_value(&mut state.target, ExportTarget::AndroidApk, "🤖 Android (.apk)");
-                ui.selectable_value(&mut state.target, ExportTarget::IosIphone, "🍎 iPhone / iOS");
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Output Folder:");
-                ui.monospace(state.output_dir.display().to_string());
-                if ui.button("Browse...").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        state.output_dir = dir;
-                    }
-                }
-            });
-
-            if state.target != ExportTarget::Windows {
+            ui.add_enabled_ui(!is_running, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Bundle / App ID:");
-                    ui.text_edit_singleline(&mut state.bundle_id);
+                    ui.label("Platform:");
+                    ui.selectable_value(&mut state.target, ExportTarget::Windows, "🪟 Windows (.exe)");
+                    ui.selectable_value(&mut state.target, ExportTarget::AndroidApk, "🤖 Android (.apk)");
+                    ui.selectable_value(&mut state.target, ExportTarget::IosIphone, "🍎 iPhone / iOS");
                 });
-            }
 
-            ui.checkbox(&mut state.release_build, "Release Build (--release)");
+                ui.horizontal(|ui| {
+                    ui.label("Output Folder:");
+                    ui.monospace(state.output_dir.display().to_string());
+                    if ui.button("Browse...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            state.output_dir = dir;
+                        }
+                    }
+                });
+
+                if state.target != ExportTarget::Windows {
+                    ui.horizontal(|ui| {
+                        ui.label("Bundle / App ID:");
+                        ui.text_edit_singleline(&mut state.bundle_id);
+                    });
+                }
+
+                ui.checkbox(&mut state.release_build, "Release Build (--release)");
+            });
             ui.separator();
 
             match state.target {
                 ExportTarget::Windows => {
-                    ui.label("Builds `fengine-player.exe` offline and bundles scenes, assets, and scripts.");
+                    ui.label("Builds `fengine-player.exe` in a background thread (UI stays responsive) and bundles scenes, assets, and scripts.");
                 }
                 ExportTarget::AndroidApk => {
                     ui.label("Generates an Android Gradle + NDK (`ash` Vulkan) project and builds `.apk` if `cargo-ndk` & Android SDK are installed.");
@@ -101,55 +144,262 @@ pub fn show_export_dialog(
             }
 
             ui.separator();
-            if ui.button("🚀 Export Now").clicked() {
-                state.status_log.clear();
-                match state.target {
-                    ExportTarget::Windows => {
-                        run_export_windows(state, project_name, project_root);
+            ui.horizontal(|ui| {
+                let can_start = !is_running;
+                if ui
+                    .add_enabled(can_start, egui::Button::new("🚀 Export Now"))
+                    .clicked()
+                {
+                    let worker = state.worker.clone();
+                    {
+                        let mut g = worker.lock().unwrap();
+                        g.in_progress = true;
+                        g.finished_ok = None;
+                        g.logs.clear();
+                        g.last_output_dir = None;
                     }
-                    ExportTarget::AndroidApk => {
-                        run_export_android(state, project_name, project_root);
-                    }
-                    ExportTarget::IosIphone => {
-                        run_export_ios(state, project_name, project_root);
-                    }
-                }
-            }
 
-            if !state.status_log.is_empty() {
-                ui.separator();
-                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                    for line in &state.status_log {
-                        ui.monospace(line);
+                    let target = state.target;
+                    let output_dir = state.output_dir.clone();
+                    let release_build = state.release_build;
+                    let bundle_id = state.bundle_id.clone();
+                    let proj_name = project_name.to_string();
+                    let proj_root = project_root.to_path_buf();
+                    let fallback_scene = if !has_active_project {
+                        sandbox_scene_json.map(str::to_string)
+                    } else {
+                        None
+                    };
+                    let ctx_clone = ctx.clone();
+
+                    std::thread::spawn(move || {
+                        let res = match target {
+                            ExportTarget::Windows => run_export_windows_bg(
+                                &worker,
+                                &output_dir,
+                                release_build,
+                                &proj_name,
+                                &proj_root,
+                                fallback_scene.as_deref(),
+                                &ctx_clone,
+                            ),
+                            ExportTarget::AndroidApk => run_export_android_bg(
+                                &worker,
+                                &output_dir,
+                                &bundle_id,
+                                &proj_name,
+                                &proj_root,
+                                fallback_scene.as_deref(),
+                                &ctx_clone,
+                            ),
+                            ExportTarget::IosIphone => Ok(run_export_ios_bg(
+                                &worker,
+                                &output_dir,
+                                &bundle_id,
+                                &proj_name,
+                                &proj_root,
+                                fallback_scene.as_deref(),
+                            )),
+                        };
+
+                        let mut g = worker.lock().unwrap();
+                        g.in_progress = false;
+                        match res {
+                            Ok(dir) => {
+                                g.finished_ok = Some(true);
+                                g.last_output_dir = Some(dir);
+                            }
+                            Err(err) => {
+                                g.finished_ok = Some(false);
+                                g.push_log(format!("FAILED: {err}"));
+                            }
+                        }
+                        ctx_clone.request_repaint();
+                    });
+                }
+
+                if is_running {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Compiling / Exporting in background...")
+                            .color(Color32::from_rgb(255, 200, 100)),
+                    );
+                } else if finished_ok == Some(true) {
+                    ui.label(
+                        RichText::new("✅ Export complete!")
+                            .strong()
+                            .color(Color32::from_rgb(100, 220, 120)),
+                    );
+                    if let Some(dir) = &last_out {
+                        if ui.button("📂 Open Folder").clicked() {
+                            let _ = dir;
+                            #[cfg(windows)]
+                            {
+                                let _ = Command::new("explorer").arg(dir).spawn();
+                            }
+                        }
                     }
-                });
+                } else if finished_ok == Some(false) {
+                    ui.label(
+                        RichText::new("❌ Export failed")
+                            .strong()
+                            .color(Color32::LIGHT_RED),
+                    );
+                }
+            });
+
+            if !logs_snapshot.is_empty() {
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &logs_snapshot {
+                            ui.monospace(line);
+                        }
+                    });
             }
         });
     state.open = keep_open;
 }
 
-fn copy_project_content(src_root: &Path, dst_root: &Path, log_out: &mut Vec<String>) -> bool {
-    if let Err(err) = std::fs::create_dir_all(dst_root) {
-        log_out.push(format!("ERROR create_dir_all {}: {err}", dst_root.display()));
-        return false;
+fn find_workspace_root() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
     }
-    let fproj_src = src_root.join(PROJECT_FILE_NAME);
-    if fproj_src.exists() {
-        if let Err(err) = std::fs::copy(&fproj_src, dst_root.join(PROJECT_FILE_NAME)) {
-            log_out.push(format!("ERROR copy project.fproj: {err}"));
-            return false;
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            candidates.push(p.to_path_buf());
         }
     }
-    for sub in ["scenes", "assets", "scripts"] {
-        let src_sub = src_root.join(sub);
-        if src_sub.exists() {
-            if let Err(err) = copy_dir_recursive(&src_sub, &dst_root.join(sub)) {
-                log_out.push(format!("ERROR copy {sub}/: {err}"));
-                return false;
+    for start in candidates {
+        let mut cur: Option<&Path> = Some(start.as_path());
+        while let Some(dir) = cur {
+            if dir.join("Cargo.toml").exists()
+                && dir.join("crates").join("fengine-player").join("Cargo.toml").exists()
+            {
+                return Some(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+fn push_worker_log(worker: &Arc<Mutex<ExportWorkerState>>, ctx: Option<&egui::Context>, line: String) {
+    if let Ok(mut g) = worker.lock() {
+        g.push_log(line);
+    }
+    if let Some(c) = ctx {
+        c.request_repaint();
+    }
+}
+
+fn configure_hidden_command(cmd: &mut Command) {
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn run_command_streaming(
+    mut cmd: Command,
+    worker: &Arc<Mutex<ExportWorkerState>>,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    configure_hidden_command(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start command: {e}"))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let w_out = worker.clone();
+    let c_out = ctx.clone();
+    let t_out = std::thread::spawn(move || {
+        if let Some(s) = stdout {
+            for line in BufReader::new(s).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    push_worker_log(&w_out, Some(&c_out), line);
+                }
             }
         }
+    });
+
+    let w_err = worker.clone();
+    let c_err = ctx.clone();
+    let t_err = std::thread::spawn(move || {
+        if let Some(s) = stderr {
+            for line in BufReader::new(s).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    push_worker_log(&w_err, Some(&c_err), line);
+                }
+            }
+        }
+    });
+
+    let status = child.wait().map_err(|e| format!("Wait error: {e}"))?;
+    let _ = t_out.join();
+    let _ = t_err.join();
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Process exited with status {status}"))
     }
-    true
+}
+
+fn copy_project_content(
+    src_root: &Path,
+    dst_root: &Path,
+    project_name: &str,
+    fallback_scene_json: Option<&str>,
+    worker: &Arc<Mutex<ExportWorkerState>>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dst_root)
+        .map_err(|e| format!("create_dir_all {}: {e}", dst_root.display()))?;
+
+    let fproj_src = src_root.join(PROJECT_FILE_NAME);
+    if fproj_src.exists() {
+        std::fs::copy(&fproj_src, dst_root.join(PROJECT_FILE_NAME))
+            .map_err(|e| format!("copy project.fproj: {e}"))?;
+        for sub in ["scenes", "assets", "scripts"] {
+            let src_sub = src_root.join(sub);
+            if src_sub.exists() {
+                copy_dir_recursive(&src_sub, &dst_root.join(sub))
+                    .map_err(|e| format!("copy {sub}/: {e}"))?;
+            }
+        }
+    } else {
+        // Exporting from unsaved Sandbox session: synthesize project.fproj + scenes/main.fscene.json
+        let proj = FEngineProject::new(project_name);
+        proj.save(&dst_root.join(PROJECT_FILE_NAME))
+            .map_err(|e| format!("write synthesized project.fproj: {e}"))?;
+        std::fs::create_dir_all(dst_root.join("scenes"))
+            .map_err(|e| format!("create scenes/: {e}"))?;
+        if let Some(json) = fallback_scene_json {
+            std::fs::write(dst_root.join(&proj.default_scene), json)
+                .map_err(|e| format!("write default scene: {e}"))?;
+        }
+        let assets_src = src_root.join("assets");
+        if assets_src.exists() {
+            copy_dir_recursive(&assets_src, &dst_root.join("assets"))
+                .map_err(|e| format!("copy assets/: {e}"))?;
+        }
+        push_worker_log(
+            worker,
+            None,
+            format!("Bundled active Sandbox scene into {}", dst_root.display()),
+        );
+    }
+    Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -167,53 +417,85 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn run_export_windows(state: &mut ExportDialogState, project_name: &str, project_root: &Path) {
-    let out_dir = state.output_dir.join("windows").join(project_name);
-    state.status_log.push(format!("Building fengine-player (release={})...", state.release_build));
+fn run_export_windows_bg(
+    worker: &Arc<Mutex<ExportWorkerState>>,
+    output_dir: &Path,
+    release_build: bool,
+    project_name: &str,
+    project_root: &Path,
+    fallback_scene_json: Option<&str>,
+    ctx: &egui::Context,
+) -> Result<PathBuf, String> {
+    let ws_root = find_workspace_root()
+        .ok_or_else(|| "Could not find FEngine workspace root (Cargo.toml + crates/fengine-player)".to_string())?;
+    let out_dir = output_dir.join("windows").join(project_name);
+
+    push_worker_log(
+        worker,
+        Some(ctx),
+        format!(
+            "Building fengine-player (release={release_build}) in {}...",
+            ws_root.display()
+        ),
+    );
 
     let mut cmd = Command::new("cargo");
-    cmd.args(["build", "-p", "fengine-player", "--offline"]);
-    if state.release_build {
+    cmd.current_dir(&ws_root);
+    cmd.args([
+        "build",
+        "-p",
+        "fengine-player",
+        "--bin",
+        "fengine-player",
+        "--offline",
+    ]);
+    if release_build {
         cmd.arg("--release");
     }
 
-    match cmd.output() {
-        Ok(output) if output.status.success() => {
-            let profile = if state.release_build { "release" } else { "debug" };
-            let exe_src = PathBuf::from("target").join(profile).join("fengine-player.exe");
-            if !copy_project_content(project_root, &out_dir, &mut state.status_log) {
-                return;
-            }
-            let exe_dst = out_dir.join(format!("{project_name}.exe"));
-            match std::fs::copy(&exe_src, &exe_dst) {
-                Ok(_) => {
-                    state.status_log.push(format!("SUCCESS: Exported Windows game to {}", out_dir.display()));
-                    log::info!("Exported Windows build to {}", out_dir.display());
-                }
-                Err(err) => {
-                    state.status_log.push(format!("ERROR copying {}: {err}", exe_src.display()));
-                }
-            }
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            state.status_log.push(format!("BUILD FAILED:\n{stderr}"));
-        }
-        Err(err) => {
-            state.status_log.push(format!("Failed to invoke cargo: {err}"));
-        }
+    run_command_streaming(cmd, worker, ctx)?;
+
+    let profile = if release_build { "release" } else { "debug" };
+    let target_root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ws_root.join("target"));
+    let exe_src = target_root.join(profile).join("fengine-player.exe");
+    if !exe_src.exists() {
+        return Err(format!("Built binary not found at {}", exe_src.display()));
     }
+
+    copy_project_content(project_root, &out_dir, project_name, fallback_scene_json, worker)?;
+
+    let exe_dst = out_dir.join(format!("{project_name}.exe"));
+    std::fs::copy(&exe_src, &exe_dst)
+        .map_err(|e| format!("ERROR copying {} -> {}: {e}", exe_src.display(), exe_dst.display()))?;
+
+    push_worker_log(
+        worker,
+        Some(ctx),
+        format!("SUCCESS: Exported Windows game to {}", exe_dst.display()),
+    );
+    log::info!("Exported Windows build to {}", out_dir.display());
+    Ok(out_dir)
 }
 
-fn run_export_android(state: &mut ExportDialogState, project_name: &str, project_root: &Path) {
-    let android_dir = state.output_dir.join("android").join(project_name);
+fn run_export_android_bg(
+    worker: &Arc<Mutex<ExportWorkerState>>,
+    output_dir: &Path,
+    bundle_id: &str,
+    project_name: &str,
+    project_root: &Path,
+    fallback_scene_json: Option<&str>,
+    ctx: &egui::Context,
+) -> Result<PathBuf, String> {
+    let ws_root = find_workspace_root()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let android_dir = output_dir.join("android").join(project_name);
     let app_dir = android_dir.join("app");
     let main_dir = app_dir.join("src/main");
     let assets_dir = main_dir.join("assets");
 
-    if !copy_project_content(project_root, &assets_dir, &mut state.status_log) {
-        return;
-    }
+    copy_project_content(project_root, &assets_dir, project_name, fallback_scene_json, worker)?;
 
     let manifest_xml = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -233,7 +515,7 @@ fn run_export_android(state: &mut ExportDialogState, project_name: &str, project
     </application>
 </manifest>
 "#,
-        pkg = state.bundle_id,
+        pkg = bundle_id,
         name = project_name
     );
 
@@ -261,17 +543,16 @@ android {{
     }}
 }}
 "#,
-        pkg = state.bundle_id
+        pkg = bundle_id
     );
 
-    let engine_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let build_ps1 = format!(
         r#"$ErrorActionPreference = "Stop"
 cargo ndk -t arm64-v8a -o "{jni}" build --manifest-path "{manifest}" -p fengine-player --lib --release --offline
 Write-Host "Native .so built! Run 'gradle assembleRelease' in {android_dir} to package APK."
 "#,
         jni = main_dir.join("jniLibs").display(),
-        manifest = engine_root.join("Cargo.toml").display(),
+        manifest = ws_root.join("Cargo.toml").display(),
         android_dir = android_dir.display()
     );
 
@@ -281,52 +562,68 @@ Write-Host "Native .so built! Run 'gradle assembleRelease' in {android_dir} to p
     let _ = std::fs::write(app_dir.join("build.gradle.kts"), app_gradle);
     let _ = std::fs::write(android_dir.join("build_apk.ps1"), build_ps1);
 
-    state.status_log.push(format!("Generated Android project at {}", android_dir.display()));
+    push_worker_log(
+        worker,
+        Some(ctx),
+        format!("Generated Android project at {}", android_dir.display()),
+    );
 
     let has_ndk = std::env::var_os("ANDROID_NDK_HOME").is_some()
         || std::env::var_os("ANDROID_HOME").is_some();
     if has_ndk {
-        let res = Command::new("cargo")
-            .args([
-                "ndk",
-                "-t",
-                "arm64-v8a",
-                "-o",
-                &main_dir.join("jniLibs").to_string_lossy(),
-                "build",
-                "-p",
-                "fengine-player",
-                "--lib",
-                "--release",
-                "--offline",
-            ])
-            .output();
-        match res {
-            Ok(o) if o.status.success() => {
-                state.status_log.push("SUCCESS: Compiled libfengine_player.so for arm64-v8a!".to_string());
-            }
-            Ok(o) => {
-                state.status_log.push(format!(
-                    "cargo-ndk output:\n{}",
-                    String::from_utf8_lossy(&o.stderr)
-                ));
-            }
-            Err(e) => {
-                state.status_log.push(format!("cargo-ndk not found ({e}). Run build_apk.ps1 after installing cargo-ndk."));
-            }
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(&ws_root);
+        cmd.args([
+            "ndk",
+            "-t",
+            "arm64-v8a",
+            "-o",
+            &main_dir.join("jniLibs").to_string_lossy(),
+            "build",
+            "-p",
+            "fengine-player",
+            "--lib",
+            "--release",
+            "--offline",
+        ]);
+        if let Err(err) = run_command_streaming(cmd, worker, ctx) {
+            push_worker_log(
+                worker,
+                Some(ctx),
+                format!("cargo-ndk build note ({err}). Run build_apk.ps1 once cargo-ndk + NDK are configured."),
+            );
+        } else {
+            push_worker_log(
+                worker,
+                Some(ctx),
+                "SUCCESS: Compiled libfengine_player.so for arm64-v8a!".to_string(),
+            );
         }
     } else {
-        state.status_log.push("NOTE: ANDROID_HOME / ANDROID_NDK_HOME not set on this PC. Install Android NDK + `cargo install cargo-ndk` and run build_apk.ps1.".to_string());
+        push_worker_log(
+            worker,
+            Some(ctx),
+            "NOTE: ANDROID_HOME / ANDROID_NDK_HOME not set on this PC. Install Android NDK + `cargo install cargo-ndk` and run build_apk.ps1.".to_string(),
+        );
     }
+    Ok(android_dir)
 }
 
-fn run_export_ios(state: &mut ExportDialogState, project_name: &str, project_root: &Path) {
-    let ios_dir = state.output_dir.join("ios").join(project_name);
+fn run_export_ios_bg(
+    worker: &Arc<Mutex<ExportWorkerState>>,
+    output_dir: &Path,
+    bundle_id: &str,
+    project_name: &str,
+    project_root: &Path,
+    fallback_scene_json: Option<&str>,
+) -> PathBuf {
+    let ios_dir = output_dir.join("ios").join(project_name);
     let res_dir = ios_dir.join("Resources");
     let src_dir = ios_dir.join("Sources");
 
-    if !copy_project_content(project_root, &res_dir, &mut state.status_log) {
-        return;
+    if let Err(err) = copy_project_content(project_root, &res_dir, project_name, fallback_scene_json, worker) {
+        push_worker_log(worker, None, err);
+        return ios_dir;
     }
     let _ = std::fs::create_dir_all(&src_dir);
 
@@ -358,7 +655,7 @@ int main(int argc, char * argv[]) {
 </dict>
 </plist>
 "#,
-        pkg = state.bundle_id,
+        pkg = bundle_id,
         name = project_name
     );
 
@@ -377,7 +674,7 @@ targets:
       OTHER_LDFLAGS: ["-lfengine_player"]
 "#,
         name = project_name,
-        pkg = state.bundle_id
+        pkg = bundle_id
     );
 
     let build_sh = format!(
@@ -396,12 +693,34 @@ xcodebuild -project "{name}.xcodeproj" -scheme "{name}" -configuration Release -
     let _ = std::fs::write(ios_dir.join("project.yml"), project_yml);
     let _ = std::fs::write(ios_dir.join("build_ios.sh"), build_sh);
 
-    state.status_log.push(format!(
-        "SUCCESS: Generated iOS Xcode project bundle at {}",
-        ios_dir.display()
-    ));
-    state.status_log.push(
-        "Copy this folder to macOS (or GitHub Actions macOS runner) and run `./build_ios.sh` to build the .ipa (requires Xcode + Apple signing)."
-            .to_string(),
+    push_worker_log(
+        worker,
+        None,
+        format!("SUCCESS: Generated iOS Xcode project bundle at {}", ios_dir.display()),
     );
+    push_worker_log(
+        worker,
+        None,
+        "Copy this folder to macOS (or GitHub Actions macOS runner) and run `./build_ios.sh` to build the .ipa (requires Xcode + Apple signing).".to_string(),
+    );
+    ios_dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_workspace_root_and_sandbox_export_bundle() {
+        let root = find_workspace_root().expect("Should locate workspace root");
+        assert!(root.join("crates").join("fengine-player").join("Cargo.toml").exists());
+
+        let tmp = std::env::temp_dir().join("fengine_export_unit_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let worker = Arc::new(Mutex::new(ExportWorkerState::default()));
+        copy_project_content(&tmp, &tmp.join("out"), "TestSandbox", Some("{}"), &worker).unwrap();
+        assert!(tmp.join("out").join(PROJECT_FILE_NAME).exists());
+        assert!(tmp.join("out").join("scenes").join("main.fscene.json").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -1851,11 +1851,23 @@ impl GameCallbacks for FEngineEditor {
             }
         }
 
-        let (proj_name, proj_root) = match &self.active_project {
-            Some(p) => (p.manifest.name.as_str(), p.root_dir.as_path()),
-            None => ("SandboxGame", self.vfs.project_root.as_path()),
+        let (proj_name, proj_root, has_project) = match &self.active_project {
+            Some(p) => (p.manifest.name.as_str(), p.root_dir.as_path(), true),
+            None => ("SandboxGame", self.vfs.project_root.as_path(), false),
         };
-        show_export_dialog(&ctx, &mut self.export_dialog, proj_name, proj_root);
+        let sandbox_json = if self.export_dialog.open && !has_project {
+            serde_json::to_string_pretty(&engine.scene.snapshot()).ok()
+        } else {
+            None
+        };
+        show_export_dialog(
+            &ctx,
+            &mut self.export_dialog,
+            proj_name,
+            proj_root,
+            has_project,
+            sandbox_json.as_deref(),
+        );
 
         // Main DockArea
         egui::CentralPanel::default()

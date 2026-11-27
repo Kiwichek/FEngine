@@ -195,6 +195,27 @@ impl GameCallbacks for PlayerApp {
                     }
                 }
 
+                // Render active Kinesis ragdolls in exported player builds
+                for ch in engine.scene.ragdolls.values() {
+                    for bt in ch.rig.bone_transforms(&engine.scene.rigid_body_set) {
+                        let bone_mat = Mat4::from_scale_rotation_translation(
+                            bt.half_extents * 2.0,
+                            bt.rotation,
+                            bt.position,
+                        );
+                        items.push(SceneDrawItem {
+                            mesh_key: 1,
+                            model: bone_mat.to_cols_array_2d(),
+                            base_color: bt.color,
+                            metallic: 0.08,
+                            roughness: 0.65,
+                            selected: false,
+                            bounds_min: [-0.5; 3],
+                            bounds_max: [0.5; 3],
+                        });
+                    }
+                }
+
                 *engine.scene_draw = Some(SceneFrameDrawData {
                     viewport_size: [vp_w, vp_h],
                     view_proj: (proj * view).to_cols_array_2d(),
