@@ -221,6 +221,37 @@ fn grab_follows_moving_rail_and_releases_when_the_collider_is_removed() {
 }
 
 #[test]
+fn single_hand_grip_yields_under_sustained_load() {
+    for overloaded in [false, true] {
+        let mut world = TestWorld::new();
+        let rail = world.bodies.insert(RigidBodyBuilder::fixed().translation(vector![0.52, 4.55, 0.0]));
+        world.colliders.insert_with_parent(ColliderBuilder::cuboid(0.08, 0.08, 2.0), rail, &mut world.bodies);
+        let mut ch = KinesisCharacter::spawn(
+            Vec3::Y * 3.5, 0.0, KinesisConfig::default(), &mut world.bodies,
+            &mut world.colliders, &mut world.impulse_joints,
+        );
+        for _ in 0..90 {
+            world.step_character(&mut ch, 1);
+            if ch.state == BehaviorState::Grabbing { break; }
+        }
+        assert_eq!(ch.state, BehaviorState::Grabbing);
+        ch.config.muscle_strength = 0.50;
+        if overloaded {
+            // Pull sideways on the wrist without moving the rail or removing its collider.
+            world.bodies[ch.rig.body(BoneId::RightHand)].add_force(
+                vector![0.0, 0.0, ch.rig.total_mass * 9.81 * 2.6], true,
+            );
+        }
+        let start = ch.time;
+        while ch.state == BehaviorState::Grabbing && ch.time - start < 0.65 {
+            world.step_character(&mut ch, 1);
+        }
+        assert_eq!(ch.state != BehaviorState::Grabbing, overloaded,
+            "overloaded={overloaded}, held for {} seconds", ch.time - start);
+    }
+}
+
+#[test]
 fn cannot_grab_a_smooth_wall_by_its_vertical_face() {
     let mut world = TestWorld::new();
     let wall = world.bodies.insert(RigidBodyBuilder::fixed().translation(vector![0.87, 3.0, 0.0]));
@@ -235,6 +266,54 @@ fn cannot_grab_a_smooth_wall_by_its_vertical_face() {
         world.step_character(&mut ch, 1);
         assert_eq!(ch.debug.grab_targets, [None, None]);
         assert_ne!(ch.state, BehaviorState::Grabbing);
+    }
+}
+
+#[test]
+fn airborne_arms_prepare_for_the_direction_of_travel() {
+    let mut wrist_depth = Vec::new();
+    for velocity_z in [3.8, -3.8] {
+        let mut world = TestWorld::new();
+        let mut ch = KinesisCharacter::spawn(Vec3::Y * 2.3, 0.0, KinesisConfig::default(),
+            &mut world.bodies, &mut world.colliders, &mut world.impulse_joints);
+        for bone in BoneId::ALL {
+            world.bodies[ch.rig.body(bone)].set_linvel(vector![0.0, -1.0, velocity_z], true);
+        }
+        world.step_character(&mut ch, 31);
+        let chest = &world.bodies[ch.rig.body(BoneId::Chest)];
+        let wrist_z: f32 = [BoneId::LeftHand, BoneId::RightHand].into_iter()
+            .map(|hand| {
+                let offset = world.bodies[ch.rig.body(hand)].translation() - chest.translation();
+                (chest.rotation().inverse() * offset).z
+            }).sum::<f32>() * 0.5;
+        assert_eq!(ch.state, BehaviorState::AirborneBrace);
+        wrist_depth.push(wrist_z);
+    }
+    assert!(wrist_depth[0] > wrist_depth[1] + 0.08,
+        "wrists should reach further forward in a forward fall: {wrist_depth:?}");
+}
+
+#[test]
+fn lateral_fall_reaches_further_with_the_near_arm() {
+    for sign in [-1.0, 1.0] {
+        let mut world = TestWorld::new();
+        let mut ch = KinesisCharacter::spawn(Vec3::Y * 2.3, 0.0, KinesisConfig::default(),
+            &mut world.bodies, &mut world.colliders, &mut world.impulse_joints);
+        for bone in BoneId::ALL {
+            world.bodies[ch.rig.body(bone)].set_linvel(vector![sign * 3.8, -1.0, 0.0], true);
+        }
+        world.step_character(&mut ch, 31);
+        let (near, far) = if sign > 0.0 {
+            (BoneId::RightHand, BoneId::LeftHand)
+        } else {
+            (BoneId::LeftHand, BoneId::RightHand)
+        };
+        let chest = &world.bodies[ch.rig.body(BoneId::Chest)];
+        let wrist = |bone| chest.rotation().inverse()
+            * (world.bodies[ch.rig.body(bone)].translation() - chest.translation());
+        assert_eq!(ch.state, BehaviorState::AirborneBrace);
+        assert!(sign * (wrist(near).x + wrist(far).x) > 0.08,
+            "near wrist {:?}, far wrist {:?}", wrist(near), wrist(far));
     }
 }
 
@@ -586,6 +665,70 @@ fn test_drunk_preset_staggers_without_exploding() {
 }
 
 #[test]
+fn side_getup_loads_the_lower_forearm_then_stands() {
+    for (left, injured) in [(true, false), (false, false), (true, true)] {
+        let mut world = TestWorld::new();
+        let mut ch = KinesisCharacter::spawn(Vec3::ZERO, 0.0, KinesisConfig::default(),
+            &mut world.bodies, &mut world.colliders, &mut world.impulse_joints);
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let roll = Rotation::from_axis_angle(&Vector::z_axis(), if left { quarter } else { -quarter });
+        for bone in BoneId::ALL {
+            let rb = &mut world.bodies[ch.rig.body(bone)];
+            let mut pose = *rb.position();
+            if bone.is_arm() {
+                // Lower the outstretched arm alongside the torso before laying it on its side.
+                let side = pose.translation.x.signum();
+                let shoulder = vector![side * 0.18, 1.40, 0.0];
+                let fold = Rotation::from_axis_angle(&Vector::z_axis(), -side * quarter);
+                pose.translation.vector = shoulder + fold * (pose.translation.vector - shoulder);
+                pose.rotation = fold * pose.rotation;
+            }
+            pose.translation.vector = roll * pose.translation.vector + vector![0.0, 0.22, 0.0];
+            pose.rotation = roll * pose.rotation;
+            rb.set_position(pose, true);
+        }
+        world.bodies.propagate_modified_body_positions_to_colliders(&mut world.colliders);
+        ch.force_get_up();
+        let arm = if left { BoneId::LeftForearm } else { BoneId::RightForearm };
+        if injured {
+            let p = world.bodies[ch.rig.body(arm)].translation();
+            ch.apply_hit_impulse(arm, Vec3::Z * 1.0, Vec3::new(p.x, p.y, p.z), &mut world.bodies);
+        }
+        let mut supported_frames = 0;
+        let mut palm_sum = 0.0;
+        let mut forearm_sum = 0.0;
+        let mut supported_lift = 0.0_f32;
+        let mut rose = false;
+        for frame in 0..600 {
+            world.step_character(&mut ch, 1);
+            let arm_impulse: f32 = world.narrow_phase.contact_pairs_with(ch.rig.collider(arm))
+                .map(ContactPair::total_impulse_magnitude).sum();
+            if frame < 48 && arm_impulse * 60.0 > ch.rig.total_mass * 9.81 * 0.12 {
+                supported_frames += 1;
+                supported_lift = supported_lift.max(world.bodies[ch.rig.body(BoneId::Chest)].translation().y - 0.22);
+            }
+            if frame < 48 {
+                forearm_sum += arm_impulse;
+                let upper_hand = if left { BoneId::RightHand } else { BoneId::LeftHand };
+                palm_sum += world.narrow_phase.contact_pairs_with(ch.rig.collider(upper_hand)).map(ContactPair::total_impulse_magnitude).sum::<f32>();
+            }
+            if ch.state == BehaviorState::BalancedStanding && world.bodies[ch.rig.body(BoneId::Pelvis)].translation().y > 0.75 {
+                rose = true;
+                break;
+            }
+        }
+        if injured {
+            assert!(palm_sum > 3.0 * forearm_sum && palm_sum > 30.0,
+                "healthy palm impulse {palm_sum}, injured forearm {forearm_sum}");
+        } else {
+            assert!(supported_frames >= 6 && supported_lift > 0.035,
+                "left {left}: forearm supported {supported_frames} frames, chest gain {supported_lift}");
+        }
+        assert!(rose, "left {left}: remained {:?}", ch.state);
+    }
+}
+
+#[test]
 fn test_getup_from_rest_on_floor() {
     let quarter_turn = std::f32::consts::FRAC_PI_2;
     for (angle, platform_speed, raised_side) in [
@@ -635,6 +778,8 @@ fn test_getup_from_rest_on_floor() {
         let mut lowest_supported_chest = f32::MAX;
         let mut supported_rise = 0.0_f32;
         let mut stable_frames = 0;
+        let mut transfer_start = None;
+        let mut rise_over_front_foot = 0.0_f32;
         for _ in 0..480 {
             world.step_character(&mut ch, 1);
             let pelvis = &world.bodies[ch.rig.body(BoneId::Pelvis)];
@@ -642,6 +787,27 @@ fn test_getup_from_rest_on_floor() {
                 .flat_map(|hand| world.narrow_phase.contact_pairs_with(ch.rig.collider(hand)))
                 .map(ContactPair::total_impulse_magnitude)
                 .sum();
+            // During the knee-to-stand drive the hips rise behind the chest, with the
+            // front foot carrying weight. A quick nod while still crawling doesn't count.
+            let hip_height = pelvis.translation().y - platform_height;
+            if ch.state == BehaviorState::GettingUp && (0.4..0.72).contains(&hip_height) {
+                let forward = pelvis.rotation() * Vector::z_axis().into_inner();
+                let forward = vector![forward.x, 0.0, forward.z].try_normalize(1e-5).unwrap_or_default();
+                let position = |bone| world.bodies[ch.rig.body(bone)].translation();
+                let stagger = (position(BoneId::LeftFoot) - position(BoneId::RightFoot)).dot(&forward);
+                let front = if stagger > 0.0 { BoneId::LeftFoot } else { BoneId::RightFoot };
+                let contact_impulse: f32 = world.narrow_phase.contact_pairs_with(ch.rig.collider(front))
+                    .map(ContactPair::total_impulse_magnitude).sum();
+                let lean = (position(BoneId::Chest) - pelvis.translation()).dot(&forward);
+                if lean > 0.09 && stagger.abs() > 0.14 && contact_impulse * 60.0 > ch.rig.total_mass * 9.81 * 0.18 {
+                    let start = *transfer_start.get_or_insert(hip_height);
+                    rise_over_front_foot = rise_over_front_foot.max(hip_height - start);
+                } else {
+                    transfer_start = None;
+                }
+            } else {
+                transfer_start = None;
+            }
             if let Some(step) = step {
                 loaded_step |= ch.state == BehaviorState::GettingUp
                     && [BoneId::LeftHand, BoneId::RightHand].into_iter().any(|hand| {
@@ -667,11 +833,72 @@ fn test_getup_from_rest_on_floor() {
                 stable_frames = 0;
             }
         }
+        if platform_speed == 0.0 && !raised_side {
+            assert!(rise_over_front_foot >= 0.08,
+                "angle {angle}: hips rose {rise_over_front_foot:.3} m while leaning over the planted front foot");
+        }
         assert!(!raised_side || loaded_step, "expected a loaded palm on the step");
         assert!(longest_load >= 30 && supported_rise > 0.12,
             "angle {angle}, consecutive loaded frames {longest_load}, supported chest rise {supported_rise}");
         assert_eq!(stable_frames, 30, "angle {angle}, final state {:?}", ch.state);
     }
+}
+
+#[test]
+fn catches_the_body_and_replants_after_the_front_foot_slips() {
+    let mut world = TestWorld::new();
+    let deck = world.bodies.insert(RigidBodyBuilder::kinematic_velocity_based());
+    let surface = world.colliders.insert_with_parent(
+        ColliderBuilder::cuboid(5.0, 0.1, 5.0)
+            .friction(1.0)
+            .friction_combine_rule(CoefficientCombineRule::Min),
+        deck,
+        &mut world.bodies,
+    );
+    let mut ch = KinesisCharacter::spawn(
+        Vec3::Y * 2.4, 0.0, KinesisConfig::default(),
+        &mut world.bodies, &mut world.colliders, &mut world.impulse_joints,
+    );
+    let mut slip_tick = None;
+    let mut hand_load_ticks = 0;
+    let mut stable_ticks = 0;
+    let mut reached_floor = false;
+    for tick in 0..720 {
+        world.step_character(&mut ch, 1);
+        let pelvis = &world.bodies[ch.rig.body(BoneId::Pelvis)];
+        let hip_height = pelvis.translation().y - 0.1;
+        reached_floor |= ch.state == BehaviorState::GettingUp && hip_height < 0.30;
+        if slip_tick.is_none() && reached_floor && ch.state == BehaviorState::GettingUp
+            && hip_height > 0.39 && pelvis.linvel().y > 0.15
+        {
+            slip_tick = Some(tick);
+            world.colliders[surface].set_friction(0.0);
+            world.bodies[deck].set_linvel(vector![1.7, 0.0, 0.0], true);
+        }
+        if let Some(start) = slip_tick {
+            if tick == start + 21 {
+                world.bodies[deck].set_linvel(Vector::zeros(), true);
+                world.colliders[surface].set_friction(1.0);
+            }
+            if tick > start + 10 && hip_height < 0.42 && ch.state == BehaviorState::GettingUp {
+                let palm_impulse: f32 = [BoneId::LeftHand, BoneId::RightHand].iter()
+                    .filter_map(|hand| world.narrow_phase.contact_pair(ch.rig.collider(*hand), surface))
+                    .map(ContactPair::total_impulse_magnitude).sum();
+                if palm_impulse > 0.12 * ch.rig.total_mass * 9.81 / 60.0 {
+                    hand_load_ticks += 1;
+                }
+            }
+            if ch.state == BehaviorState::BalancedStanding && hip_height > 0.75 {
+                stable_ticks += 1;
+                if stable_ticks >= 30 { break; }
+            } else {
+                stable_ticks = 0;
+            }
+        }
+    }
+    assert!(slip_tick.is_some(), "the platform must move during the rise");
+    assert!(hand_load_ticks >= 12, "expected the palms to take weight again: {hand_load_ticks}");
+    assert_eq!(stable_ticks, 30, "failed to regain stance after replanting the foot");
 }
 
 #[test]
@@ -728,5 +955,151 @@ fn impact_severity_controls_whether_the_character_falls() {
             }
         }
         assert_eq!(fallen_frames >= 15, should_fall, "height {height}, hit {hit:?}, floor frames {fallen_frames}");
+    }
+}
+
+#[test]
+fn recovered_character_keeps_a_foot_planted_through_standing() {
+    // Reproduce both the flat-floor drop and the raised deck in the slip preview.
+    for raised_deck in [false, true] {
+        let mut world = TestWorld::new();
+        let height = if raised_deck { 0.1 } else { 0.0 };
+        if raised_deck {
+            let deck = world.bodies.insert(RigidBodyBuilder::kinematic_velocity_based());
+            world.colliders.insert_with_parent(
+                ColliderBuilder::cuboid(5.0, height, 5.0).friction(1.0)
+                    .friction_combine_rule(CoefficientCombineRule::Min),
+                deck, &mut world.bodies,
+            );
+        }
+        let mut ch = KinesisCharacter::spawn(
+            Vec3::Y * 2.4, 0.0, KinesisConfig::default(),
+            &mut world.bodies, &mut world.colliders, &mut world.impulse_joints,
+        );
+        let mut came_from_floor = false;
+        let mut standing_tick = None;
+        let mut handoff_speed = 0.0;
+        let mut peak_clearance = 0.0_f32;
+        let mut peak_tick = 0;
+        let mut unsupported_ticks = 0;
+        let mut longest_flight = 0;
+        for tick in 0..900 {
+            world.step_character(&mut ch, 1);
+            let pelvis = &world.bodies[ch.rig.body(BoneId::Pelvis)];
+            let hip_height = pelvis.translation().y - height;
+            came_from_floor |= ch.state == BehaviorState::GettingUp && hip_height < 0.40;
+            if !came_from_floor { continue; }
+
+            if standing_tick.is_none() && hip_height > 0.75
+                && matches!(ch.state, BehaviorState::BalancedStanding | BehaviorState::Staggering)
+            {
+                standing_tick = Some(tick);
+                handoff_speed = pelvis.linvel().y;
+            }
+            if hip_height > 0.72 || standing_tick.is_some() {
+                let mut clearance = f32::INFINITY;
+                let mut load = 0.0;
+                for foot in [BoneId::LeftFoot, BoneId::RightFoot] {
+                    let handle = ch.rig.collider(foot);
+                    clearance = clearance.min(world.colliders[handle].compute_aabb().mins.y - height);
+                    load += world.narrow_phase.contact_pairs_with(handle)
+                        .map(ContactPair::total_impulse_magnitude).sum::<f32>();
+                }
+                if load < 0.01 {
+                    if clearance > peak_clearance {
+                        peak_clearance = clearance;
+                        peak_tick = tick;
+                    }
+                    unsupported_ticks += 1;
+                    longest_flight = longest_flight.max(unsupported_ticks);
+                } else {
+                    unsupported_ticks = 0;
+                }
+            }
+            if standing_tick.is_some_and(|start| tick - start >= 120) { break; }
+        }
+        assert!(standing_tick.is_some(), "never recovered to standing");
+        assert!(peak_clearance < 0.012 && longest_flight < 4 && handoff_speed < 0.40,
+            "deck={raised_deck}: soles cleared the floor by {peak_clearance:.3} m at tick {peak_tick}, unloaded for {longest_flight} ticks, handoff {standing_tick:?} at {handoff_speed:.3} m/s");
+    }
+}
+
+#[test]
+fn waits_below_ceiling_and_stands_when_it_is_removed() {
+    let mut world = TestWorld::new();
+    let ceiling = world.colliders.insert(ColliderBuilder::cuboid(2.0, 0.1, 2.0)
+        .translation(vector![0.0, 1.4, 0.0]));
+    let mut character = KinesisCharacter::spawn(
+        Vec3::ZERO, 0.0, KinesisConfig::default(),
+        &mut world.bodies, &mut world.colliders, &mut world.impulse_joints,
+    );
+    let roll = Rotation::from_axis_angle(&Vector::x_axis(), std::f32::consts::FRAC_PI_2);
+    for bone in BoneId::ALL {
+        let body = &mut world.bodies[character.rig.body(bone)];
+        let mut pose = *body.position();
+        pose.translation.vector = roll * pose.translation.vector + vector![0.0, 0.23, 0.0];
+        pose.rotation = roll * pose.rotation;
+        body.set_position(pose, true);
+    }
+    world.step_character(&mut character, 24);
+    character.force_get_up();
+    for frame in 0..540 {
+        world.step_character(&mut character, 1);
+        assert_ne!(character.state, BehaviorState::BalancedStanding);
+        if frame > 160 {
+            assert_eq!(character.state, BehaviorState::GettingUp, "restarted below ceiling at frame {frame}");
+        }
+    }
+    world.colliders.remove(ceiling, &mut world.island_manager, &mut world.bodies, true);
+    for _ in 0..180 {
+        world.step_character(&mut character, 1);
+        if character.state == BehaviorState::BalancedStanding { return; }
+    }
+    panic!("failed to stand after ceiling was removed");
+}
+
+#[test]
+fn clears_the_rail_after_releasing_it() {
+    for speed in [0.0, 0.40] {
+        let mut world = TestWorld::new();
+        let rail = world.bodies.insert(
+            RigidBodyBuilder::kinematic_position_based().translation(vector![0.52, 1.55, 0.0]),
+        );
+        world.colliders.insert_with_parent(
+            ColliderBuilder::cuboid(0.08, 0.08, 2.0).friction(1.0),
+            rail, &mut world.bodies,
+        );
+        let mut character = KinesisCharacter::spawn(
+            Vec3::Y * 0.5, 0.0, KinesisConfig::default(),
+            &mut world.bodies, &mut world.colliders, &mut world.impulse_joints,
+        );
+        let mut held = false;
+        let mut released_at = None;
+        let mut standing_frames = 0;
+        for tick in 0..360 {
+            if held {
+                let z = world.bodies[rail].translation().z + speed / 60.0;
+                world.bodies[rail].set_next_kinematic_translation(vector![0.52, 1.55, z]);
+            }
+            world.step_character(&mut character, 1);
+            if character.state == BehaviorState::Grabbing {
+                held = true;
+            } else if held {
+                let release_tick = *released_at.get_or_insert(tick);
+                let hip = world.bodies[character.rig.body(BoneId::Pelvis)].translation();
+                if character.state == BehaviorState::BalancedStanding
+                    && hip.y > 0.8 && (hip.x - 0.52).abs() > 0.21
+                {
+                    standing_frames += 1;
+                    if standing_frames >= 30 { break; }
+                } else {
+                    standing_frames = 0;
+                }
+                if tick - release_tick >= 240 { break; }
+            }
+        }
+        let hip = world.bodies[character.rig.body(BoneId::Pelvis)].translation();
+        assert!(held && released_at.is_some(), "rail speed {speed}: missing grab or release");
+        assert_eq!(standing_frames, 30, "rail speed {speed}, pelvis {hip:?}, state {:?}", character.state);
     }
 }
