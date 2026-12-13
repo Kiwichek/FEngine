@@ -1,5 +1,6 @@
 /target/
 /exports/
+/.toolchain/
 **/*.rs.bk
 *.pdb
 .DS_Store

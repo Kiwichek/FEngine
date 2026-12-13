@@ -1855,7 +1855,13 @@ impl GameCallbacks for FEngineEditor {
             Some(p) => (p.manifest.name.as_str(), p.root_dir.as_path(), true),
             None => ("SandboxGame", self.vfs.project_root.as_path(), false),
         };
-        let sandbox_json = if self.export_dialog.open && !has_project {
+        // Always export the scene as it currently looks in the editor,
+        // not just when no project is open: with a project open, the
+        // in-memory scene may contain unsaved edits (or the user may
+        // have "Save As"-ed a different scene than the project's
+        // default one), and shipping the stale file from disk was a
+        // classic "exported game is empty/outdated" bug.
+        let live_scene_json = if self.export_dialog.open {
             serde_json::to_string_pretty(&engine.scene.snapshot()).ok()
         } else {
             None
@@ -1866,7 +1872,7 @@ impl GameCallbacks for FEngineEditor {
             proj_name,
             proj_root,
             has_project,
-            sandbox_json.as_deref(),
+            live_scene_json.as_deref(),
         );
 
         // Main DockArea

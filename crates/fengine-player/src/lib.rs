@@ -235,10 +235,66 @@ impl GameCallbacks for PlayerApp {
     }
 }
 
-pub fn run_player(project_root: PathBuf) {
+/// Returns `base` (or `base/Resources`) whichever actually contains a
+/// `project.fproj`. Exported games keep the manifest next to the
+/// executable on Windows, while iOS bundles may nest the exported files
+/// under a `Resources/` folder inside the `.app`.
+pub fn resolve_project_root_from(base: &Path) -> PathBuf {
+    for cand in [
+        base.to_path_buf(),
+        base.join("Resources"),
+        base.join("resources"),
+    ] {
+        if cand.join(PROJECT_FILE_NAME).exists() {
+            return cand;
+        }
+    }
+    base.to_path_buf()
+}
+
+/// Locates the exported project directory: next to the executable first
+/// (works when launched from Explorer/a shortcut with an unrelated
+/// working directory), then the current directory.
+pub fn resolve_project_root() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut candidates = vec![exe_dir.clone()];
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    for cand in &candidates {
+        let resolved = resolve_project_root_from(cand);
+        if resolved.join(PROJECT_FILE_NAME).exists() {
+            return resolved;
+        }
+    }
+    exe_dir
+}
+
+fn build_player(project_root: PathBuf) -> (EngineConfig, PlayerApp) {
     init_engine_logger();
+    let project_root = resolve_project_root_from(&project_root);
     let fproj = project_root.join(PROJECT_FILE_NAME);
-    let manifest = FEngineProject::load(&fproj).unwrap_or_else(|_| FEngineProject::new("FEngine Game"));
+    let manifest = match FEngineProject::load(&fproj) {
+        Ok(m) => m,
+        Err(err) => {
+            // Do not fail silently with an empty black window: say exactly
+            // where the game expected its files. This almost always means
+            // the .exe/.apk was copied somewhere without its data folder.
+            let msg = format!(
+                "FEngine Player: no readable {} at {} ({err}). \
+                 The exported game files are missing next to the executable -- \
+                 keep the whole exported folder together (or re-export from the editor).",
+                PROJECT_FILE_NAME,
+                fproj.display()
+            );
+            eprintln!("{msg}");
+            log::error!("{msg}");
+            FEngineProject::new("FEngine Game")
+        }
+    };
 
     let _ = Quat::IDENTITY;
     let config = EngineConfig {
@@ -250,23 +306,185 @@ pub fn run_player(project_root: PathBuf) {
         run_scripts_on_start: false,
         icon_png: Some(include_bytes!("../../../assets/icon.png")),
     };
+    let app = PlayerApp {
+        project_root,
+        manifest,
+        meshes: PlayerMeshCache::new(),
+    };
+    (config, app)
+}
 
-    fengine_core::run(
-        config,
-        PlayerApp {
-            project_root,
-            manifest,
-            meshes: PlayerMeshCache::new(),
-        },
+/// Desktop entry (Windows/Linux/macOS/iOS host run). Android must go
+/// through [`run_player_android`] because winit needs the `AndroidApp`.
+#[cfg(not(target_os = "android"))]
+pub fn run_player(project_root: PathBuf) {
+    let (config, app) = build_player(project_root);
+    fengine_core::run(config, app);
+}
+
+/// Android entry: called from `android_main` with the `AndroidApp`
+/// provided by the android-activity glue.
+#[cfg(target_os = "android")]
+pub fn run_player_android(
+    project_root: PathBuf,
+    android_app: winit::platform::android::activity::AndroidApp,
+) {
+    let (config, app) = build_player(project_root);
+    fengine_core::run_with_android_app(config, app, android_app);
+}
+
+/// Rejects absolute paths and `..` traversal in asset names coming from
+/// the APK (they are written to the app's private files dir).
+#[cfg(target_os = "android")]
+fn is_safe_asset_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && rel.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// Extracts the project files bundled in the APK `assets/` dir into the
+/// app's private internal-data dir and returns that directory.
+///
+/// APK assets are NOT real filesystem files, so the plain
+/// `Path::join(...)+fs::read` loading used on desktop finds nothing on
+/// Android and the exported game starts empty. The exporter writes a
+/// `fengine_assets.txt` file list into the APK; when it is missing we
+/// fall back to walking the asset dirs recursively. Extraction is
+/// skipped per-file when the on-device copy already has the same size
+/// (i.e. it came from the currently installed APK).
+#[cfg(target_os = "android")]
+fn extract_android_project(
+    app: &winit::platform::android::activity::AndroidApp,
+) -> PathBuf {
+    use std::ffi::CString;
+    use std::io::Read;
+
+    let base = app
+        .internal_data_path()
+        .or_else(|| app.external_data_path())
+        .unwrap_or_else(std::env::temp_dir);
+    let dest_root = base.join("fengine_project");
+    let mgr = app.asset_manager();
+
+    let read_asset = |rel: &str| -> Option<Vec<u8>> {
+        let cpath = CString::new(rel).ok()?;
+        let mut asset = mgr.open(&cpath)?;
+        let mut buf = Vec::with_capacity(asset.length());
+        asset.read_to_end(&mut buf).ok().map(|_| buf)
+    };
+
+    // 1) Preferred: explicit file list written by the exporter.
+    let mut files: Vec<String> = Vec::new();
+    if let Some(list) = read_asset("fengine_assets.txt") {
+        if let Ok(text) = std::str::from_utf8(&list) {
+            for line in text.lines() {
+                let rel = line.trim();
+                if is_safe_asset_rel(rel) {
+                    files.push(rel.to_string());
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: recursively walk asset directories (iteratively, so
+    //    no helper needs to name the AssetManager type).
+    if files.is_empty() {
+        let mut stack: Vec<String> = vec![String::new()];
+        while let Some(dir) = stack.pop() {
+            let cdir = match CString::new(dir.as_str()) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let Some(adir) = mgr.open_dir(&cdir) else {
+                continue;
+            };
+            let names: Vec<String> = adir
+                .map(|c| c.to_string_lossy().into_owned())
+                .collect();
+            for name in names {
+                if name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                let rel = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
+                let opens_as_file = CString::new(rel.as_str())
+                    .map(|c| mgr.open(&c).is_some())
+                    .unwrap_or(false);
+                if opens_as_file {
+                    files.push(rel);
+                } else {
+                    stack.push(rel);
+                }
+            }
+        }
+    }
+
+    // 3) Last resort: the well-known project layout.
+    if files.is_empty() {
+        files = vec![
+            PROJECT_FILE_NAME.to_string(),
+            "scenes/main.fscene.json".to_string(),
+            "scripts/main.luau".to_string(),
+        ];
+    }
+
+    let mut extracted = 0usize;
+    for rel in &files {
+        if !is_safe_asset_rel(rel) {
+            continue;
+        }
+        let dest = dest_root.join(rel);
+        let Some(cpath) = CString::new(rel.as_str()).ok() else {
+            continue;
+        };
+        let Some(mut asset) = mgr.open(&cpath) else {
+            continue;
+        };
+        let expected_len = asset.length();
+        if expected_len > 0 {
+            if let Ok(meta) = std::fs::metadata(&dest) {
+                if meta.len() as usize == expected_len {
+                    continue; // already extracted from this APK build
+                }
+            }
+        }
+        let mut buf = Vec::with_capacity(expected_len);
+        if asset.read_to_end(&mut buf).is_err() {
+            eprintln!("FEngine Player: failed to read APK asset {rel}");
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&dest, &buf) {
+            Ok(()) => extracted += 1,
+            Err(err) => eprintln!("FEngine Player: cannot write {}: {err}", dest.display()),
+        }
+    }
+    eprintln!(
+        "FEngine Player: extracted {extracted}/{} APK assets into {}",
+        files.len(),
+        dest_root.display()
     );
+    dest_root
+}
+
+/// Required entry point for `android-activity` (NativeActivity glue).
+/// The symbol must be exported unmangled with Rust ABI; the glue spawns
+/// this on a dedicated thread and expects it to run the event loop.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    let root = extract_android_project(&app);
+    run_player_android(root, app);
 }
 
 #[cfg(target_os = "ios")]
 #[no_mangle]
 pub extern "C" fn fengine_ios_main() {
-    let root = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."));
-    run_player(root);
+    run_player(resolve_project_root());
 }

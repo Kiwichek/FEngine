@@ -17,3 +17,10 @@ fengine-vfs = { path = "../fengine-vfs" }
 egui = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
+
+# Android: `android_main()` entry point (via winit's re-exported
+# android-activity glue) + reading files packaged in the APK assets.
+# Without these, an exported APK has no entry point and crashes on launch.
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { workspace = true }
+winit = { workspace = true }

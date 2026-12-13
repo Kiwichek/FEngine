@@ -1437,6 +1437,8 @@ dependencies = [
  "fengine-script",
  "fengine-vfs",
  "log",
+ "ndk 0.9.0",
+ "winit",
 ]
 
 [[package]]

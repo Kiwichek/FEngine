@@ -23,7 +23,11 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Windowing & handles
-winit = "0.30"
+# NOTE: "android-native-activity" is required on Android: without it the
+# android-activity glue provides no entry point at all and winit's
+# EventLoop cannot be created (it panics asking for an AndroidApp).
+# The feature is a no-op on desktop targets.
+winit = { version = "0.30", features = ["android-native-activity"] }
 raw-window-handle = "0.6"
 
 # Graphics: Vulkan (Windows / Android) & Metal (iOS / macOS)

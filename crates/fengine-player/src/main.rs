@@ -1,16 +1,11 @@
-use std::path::PathBuf;
-
+// Desktop binary entry point. On Android this binary is never used:
+// the APK loads the cdylib (`libfengine_player.so`) whose entry point is
+// `android_main()` in lib.rs.
+#[cfg(not(target_os = "android"))]
 fn main() {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    let root = if exe_dir.join("project.fproj").exists() {
-        exe_dir
-    } else {
-        std::env::current_dir().unwrap_or(exe_dir)
-    };
-
+    let root = fengine_player::resolve_project_root();
     fengine_player::run_player(root);
 }
+
+#[cfg(target_os = "android")]
+fn main() {}

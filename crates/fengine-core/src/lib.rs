@@ -181,6 +181,19 @@ impl<G: GameCallbacks> EngineApp<G> {
 }
 
 impl<G: GameCallbacks> ApplicationHandler for EngineApp<G> {
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // Android/iOS destroyed the native window/surface (app backgrounded,
+        // activity recreated, rotation...). Drop UI -> RHI -> window, in
+        // that order, so the next resumed() builds a fresh surface instead
+        // of rendering into a dead one (classic "black screen after
+        // returning from background" bug). Scene/script state lives on
+        // EngineApp itself and survives; only GPU objects are recreated.
+        self.ui = None;
+        self.rhi = None;
+        self.window = None;
+        self.last_frame = Instant::now();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -397,12 +410,63 @@ fn convert_ui_output(
     }
 }
 
-/// Runs the FEngine main event loop.
-pub fn run(config: EngineConfig, callbacks: impl GameCallbacks) {
-    let event_loop = EventLoop::new().expect("Failed to create winit EventLoop");
+/// On Android the event-loop builder needs the [`AndroidApp`] that
+/// `android-activity` passes to `android_main()`; everywhere else this
+/// placeholder type keeps `run_inner` platform-independent.
+#[cfg(target_os = "android")]
+type AndroidAppArg = winit::platform::android::activity::AndroidApp;
+#[cfg(not(target_os = "android"))]
+type AndroidAppArg = ();
+
+fn run_inner(
+    config: EngineConfig,
+    callbacks: impl GameCallbacks,
+    android_app: Option<AndroidAppArg>,
+) {
+    let mut builder = EventLoop::<()>::builder();
+    #[cfg(target_os = "android")]
+    {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        // EventLoop::new() panics on Android without an AndroidApp; with
+        // one registered here the loop below works as on desktop.
+        if let Some(android_app) = android_app {
+            builder.with_android_app(android_app);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = android_app;
+    let event_loop = builder.build().expect("Failed to create winit EventLoop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = EngineApp::new(config, callbacks);
     event_loop
         .run_app(&mut app)
         .expect("Event loop exited with error");
+}
+
+/// Runs the FEngine main event loop.
+///
+/// On Android this cannot work on its own: winit requires the
+/// `AndroidApp` from `android_main()` (see [`run_with_android_app`]).
+/// Calling it on Android anyway fails fast with winit's own message
+/// explaining that an `AndroidApp` is required.
+pub fn run(config: EngineConfig, callbacks: impl GameCallbacks) {
+    run_inner(config, callbacks, None)
+}
+
+/// Runs the FEngine main event loop on Android, using the `AndroidApp`
+/// handed to the `android_main()` entry point by `android-activity`:
+///
+/// ```ignore
+/// #[unsafe(no_mangle)]
+/// fn android_main(app: winit::platform::android::activity::AndroidApp) {
+///     fengine_core::run_with_android_app(config, callbacks, app);
+/// }
+/// ```
+#[cfg(target_os = "android")]
+pub fn run_with_android_app(
+    config: EngineConfig,
+    callbacks: impl GameCallbacks,
+    android_app: winit::platform::android::activity::AndroidApp,
+) {
+    run_inner(config, callbacks, Some(android_app));
 }

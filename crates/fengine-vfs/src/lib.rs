@@ -174,10 +174,19 @@ impl HotReloadWatcher {
 pub mod android_assets {
     use ndk::asset::AssetManager;
     use std::ffi::CString;
+    use std::io::Read;
 
+    /// Reads a whole file packaged in the APK `assets/` dir.
+    ///
+    /// NOTE: do not use `Asset::buffer()` here — `AssetManager::open`
+    /// opens assets in streaming mode, and `AAsset_getBuffer` only works
+    /// for assets opened in buffer mode, so `buffer()` always failed
+    /// (returned an error) and every APK asset read as "missing".
     pub fn read_apk_asset(mgr: &AssetManager, path: &str) -> Option<Vec<u8>> {
         let c_path = CString::new(path).ok()?;
         let mut asset = mgr.open(&c_path)?;
-        asset.buffer().ok().map(|b| b.to_vec())
+        let mut buf = Vec::with_capacity(asset.length());
+        asset.read_to_end(&mut buf).ok()?;
+        Some(buf)
     }
 }

@@ -1,5 +1,4 @@
 # FEngine
-
 Mobile & Desktop 3D Game Engine in Rust with a built-in Scene Editor.
 
 ## Stack
@@ -19,3 +18,52 @@ All crates are vendored offline in `libs/`.
 ```powershell
 cargo run -p fengine-editor --offline
 ```
+
+## Exporting a game (editor menu: File > Export Game)
+
+The scene currently open in the editor is always exported as-is,
+including unsaved changes — no need to save first (saving is still
+recommended). Output goes to `<output>/windows|android|ios/<ProjectName>`.
+
+### Windows (.exe)
+Builds `fengine-player` with cargo (`--release` when the checkbox is set)
+and places `<ProjectName>.exe` next to `project.fproj`, `scenes/`,
+`assets/` and `scripts/`. Keep the whole folder together and run the
+.exe from inside it — copying the .exe alone leaves the game without
+its data. `cargo` is located via `$CARGO`, `$CARGO_HOME`, `~/.cargo/bin`,
+a portable `.toolchain` folder, or PATH, so launching the editor by
+double-click works too. Building the player also needs a host C/C++
+compiler for the Luau script engine: `$CC/$CXX`, `gcc`/`clang` on PATH
+and portable MinGW are used when present; otherwise portable
+MinGW-w64 (~112 MB) is downloaded once into
+`%LOCALAPPDATA%\FEngine\mingw` and used instead of a Visual
+Studio / MinGW install.
+
+### Android (.apk)
+Generates a complete Gradle project and builds an installable
+`<ProjectName>.apk` in the project folder (arm64 for phones + x86_64
+for emulators, debug-signed so it installs without extra setup;
+release builds use the debug signing config — swap in your own keystore
+for store releases).
+
+Toolchain auto-detection, in order: env vars (`ANDROID_HOME`,
+`ANDROID_NDK_HOME`, `JAVA_HOME`, `CARGO`), standard install locations
+(Android Studio SDK/JBR, `%LOCALAPPDATA%\Android\Sdk`), and portable
+`.toolchain` folders (in the workspace or in sibling Desktop projects —
+the `setup_env.ps1` layout with Rust, SDK, JDK and Gradle side by side).
+Missing pieces are fetched automatically where possible: the NDK
+(`ndk;26.3.11579264`) and SDK platform packages via `sdkmanager`, Rust
+Android targets via `rustup`, and Gradle 8.7 (downloaded once into
+`%LOCALAPPDATA%\FEngine\gradle-8.7`). No `cargo-ndk` needed — the
+native library is built directly with the NDK clang.
+
+To rebuild by hand later, double-click `build_apk.bat` in the generated
+folder. Install with `adb install -r <ProjectName>.apk` (or copy the
+APK to the phone and open it).
+
+### iOS / iPhone
+Generates an XcodeGen project (`project.yml`, `Info.plist`,
+`ExportOptions.plist`, `main.m`, `Resources/`) plus `build_ios.sh`.
+iOS cannot be built on Windows: copy the folder to a Mac with Xcode,
+run `brew install xcodegen` and `rustup target add aarch64-apple-ios`,
+then `./build_ios.sh` (optionally with `DEVELOPMENT_TEAM=XXXXXXXXXX`).
