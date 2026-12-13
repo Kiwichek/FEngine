@@ -1,5 +1,6 @@
 /target/
 /exports/
+/dist/
 /.toolchain/
 **/*.rs.bk
 *.pdb

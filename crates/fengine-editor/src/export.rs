@@ -1471,6 +1471,23 @@ if (-not $Cargo) { Fail "cargo not found. Install Rust from https://rustup.rs (o
 Apply-PortableRustEnv $Cargo
 Log "cargo: $Cargo"
 
+# Host build scripts are linked with the windows-gnu linker on this host;
+# rustc shells out to `dlltool` (which itself calls `as`) to create import
+# libraries, and a bare rustup install has neither on PATH (release builds
+# hit this reliably). Put a MinGW binutils dir on PATH when available.
+$mingwBin = $null
+if ($Portable -and (Test-Path (Join-Path $Portable 'mingw\bin\dlltool.exe'))) {
+    $mingwBin = Join-Path $Portable 'mingw\bin'
+} elseif (Get-Command dlltool -ErrorAction SilentlyContinue) {
+    $mingwBin = Split-Path (Get-Command dlltool).Source -Parent
+}
+if ($mingwBin) {
+    $env:Path = "$mingwBin;$env:Path"
+    Log "MinGW binutils on PATH (dlltool/as for host linking): $mingwBin"
+} else {
+    Log "WARNING: dlltool not found; if host build-script linking fails, install MinGW-w64 or run tools\setup_toolchain.ps1 (from the FEngine repo)."
+}
+
 $Ndk = Find-Ndk $Sdk
 if (-not $Ndk) {
     $sm = Find-SdkManager $Sdk

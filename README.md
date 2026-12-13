@@ -80,3 +80,10 @@ Generates an XcodeGen project (`project.yml`, `Info.plist`,
 iOS cannot be built on Windows: copy the folder to a Mac with Xcode,
 run `brew install xcodegen` and `rustup target add aarch64-apple-ios`,
 then `./build_ios.sh` (optionally with `DEVELOPMENT_TEAM=XXXXXXXXXX`).
+
+## License / Sale
+
+The project is sold outright with a full transfer of all rights to a
+single buyer — see `SALE_AGREEMENT.md` and `TERMS_OF_SALE.md`.
+Third-party dependencies in `libs/` remain under their own licenses
+(see `THIRD_PARTY_LICENSES.md`).

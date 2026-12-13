@@ -1,0 +1,11 @@
+FEngine is sold with a full transfer of all rights to the buyer under
+SALE_AGREEMENT.md. There is no separate license for the engine itself:
+upon payment under that agreement, all exclusive rights in the engine
+source code, binaries, documentation and other materials in this
+repository pass to the buyer.
+
+Third-party components vendored in `libs/` are NOT owned by the seller
+and are not transferred. They remain under their own licenses
+(MIT, Apache-2.0, BSD, ISC, Unicode and others — see
+THIRD_PARTY_LICENSES.md and each crate's license files) and must be
+complied with by any further distributor, including the buyer.
