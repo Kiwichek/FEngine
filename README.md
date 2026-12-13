@@ -19,6 +19,19 @@ All crates are vendored offline in `libs/`.
 cargo run -p fengine-editor --offline
 ```
 
+The `.toolchain/` folder (Rust + Android SDK/NDK + JDK + Gradle +
+MinGW, ~5.5 GB) is intentionally not committed to git. Recreate it
+with one command, then load it into your shell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\setup_toolchain.ps1
+. .\tools\env.ps1
+```
+
+Export auto-detects `.toolchain/` in the workspace, so after running
+the setup script both Windows and Android exports work with no
+machine-wide installs.
+
 ## Exporting a game (editor menu: File > Export Game)
 
 The scene currently open in the editor is always exported as-is,
