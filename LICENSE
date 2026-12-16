@@ -1,11 +1,31 @@
-FEngine is sold with a full transfer of all rights to the buyer under
-SALE_AGREEMENT.md. There is no separate license for the engine itself:
-upon payment under that agreement, all exclusive rights in the engine
-source code, binaries, documentation and other materials in this
-repository pass to the buyer.
+FEngine PROPRIETARY LICENSE
 
-Third-party components vendored in `libs/` are NOT owned by the seller
-and are not transferred. They remain under their own licenses
+Copyright (c) 2026 FEngine Team. All rights reserved.
+
+The FEngine game engine, including its source code, binaries, scene
+editor, player, documentation, assets and all other materials contained
+in this repository (collectively, the "Software"), is the proprietary
+property of FEngine Team.
+
+No rights are granted by this license or by making the Software
+available. In particular, but without limitation, the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software are reserved to FEngine Team. Any use of the Software
+requires prior written permission from FEngine Team. Unauthorized
+copying, modification, distribution or use of the Software, in whole or
+in part, is strictly prohibited.
+
+Third-party components vendored in `libs/` are NOT owned by FEngine Team
+and are not covered by this license. They remain under their own licenses
 (MIT, Apache-2.0, BSD, ISC, Unicode and others — see
 THIRD_PARTY_LICENSES.md and each crate's license files) and must be
-complied with by any further distributor, including the buyer.
+complied with by any recipient or distributor. Nothing in this license
+overrides the terms of those third-party licenses.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT
+OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
+THE USE OR OTHER DEALINGS IN THE SOFTWARE.

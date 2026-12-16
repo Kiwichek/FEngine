@@ -3,6 +3,12 @@
 All notable changes to FEngine are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+- Switched to a proprietary license (`LICENSE`, FEngine Team); removed
+  all sale and transfer-of-rights materials.
+
 ## [0.1.0-alpha] - 2026-12-13
 
 First public early-access release preparation.
@@ -36,7 +42,7 @@ First public early-access release preparation.
   recreation (Rust, JDK 17, Android SDK/NDK, Gradle, MinGW) into
   `.toolchain/`; `tools/env.ps1` loads it into a shell session.
 - `THIRD_PARTY_LICENSES.md` — license list for all 515 vendored crates.
-- `TERMS_OF_SALE.md`, `docs/QUICKSTART.md`, `docs/STORE_PAGE.md`.
+- `docs/QUICKSTART.md`.
 - CI workflow (Windows test build; Android target checks).
 
 ### Known limitations

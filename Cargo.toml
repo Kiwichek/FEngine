@@ -19,7 +19,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 authors = ["FEngine Team"]
-license = "LicenseRef-FEngine-All-Rights-Transferred"
+license = "LicenseRef-FEngine-Proprietary"
 
 [workspace.dependencies]
 # Windowing & handles
