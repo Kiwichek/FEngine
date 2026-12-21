@@ -405,16 +405,19 @@ impl Scene3DVulkanPass {
             return Ok(false);
         }
         unsafe {
-            let _ = device.device_wait_idle();
-            destroy_offscreen_target(device, &self.target);
+            device
+                .device_wait_idle()
+                .map_err(|e| RhiError::Surface(format!("device_wait_idle during viewport resize: {e}")))?;
         }
-        self.target = create_offscreen_target(
+        let new_target = create_offscreen_target(
             instance,
             physical_device,
             device,
             self.render_pass,
             vk::Extent2D { width: w, height: h },
         )?;
+        unsafe { destroy_offscreen_target(device, &self.target) };
+        self.target = new_target;
         Ok(true)
     }
 
@@ -431,8 +434,44 @@ impl Scene3DVulkanPass {
             if self.meshes.contains_key(&m.key) || m.vertices.is_empty() || m.indices.is_empty() {
                 continue;
             }
+            if m.vertices.len() > u32::MAX as usize
+                || m.indices.len() > u32::MAX as usize
+                || m.indices.iter().any(|&idx| idx as usize >= m.vertices.len())
+            {
+                return Err(RhiError::InvalidInput(format!(
+                    "mesh {} has invalid or oversized vertex/index data",
+                    m.key
+                )));
+            }
+            if let Some(([width, height], rgba)) = &m.base_color_texture {
+                let expected = (*width as usize)
+                    .checked_mul(*height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .ok_or_else(|| {
+                        RhiError::InvalidInput(format!("mesh {} texture dimensions overflow", m.key))
+                    })?;
+                if *width == 0 || *height == 0 || rgba.len() != expected {
+                    return Err(RhiError::InvalidInput(format!(
+                        "mesh {} texture has dimensions [{}, {}] and {} bytes (expected {})",
+                        m.key, width, height, rgba.len(), expected
+                    )));
+                }
+            }
+            let vertex_bytes = m
+                .vertices
+                .len()
+                .checked_mul(size_of::<SceneVertex>())
+                .ok_or_else(|| RhiError::InvalidInput(format!("mesh {} vertex size overflow", m.key)))?;
+            let index_bytes = m
+                .indices
+                .len()
+                .checked_mul(size_of::<u32>())
+                .ok_or_else(|| RhiError::InvalidInput(format!("mesh {} index size overflow", m.key)))?;
             let v_bytes = bytemuck::cast_slice(&m.vertices);
             let i_bytes = bytemuck::cast_slice(&m.indices);
+            if v_bytes.len() != vertex_bytes || i_bytes.len() != index_bytes {
+                return Err(RhiError::InvalidInput(format!("mesh {} buffer size mismatch", m.key)));
+            }
             let (vb, vb_mem) = create_host_buffer_with_data(
                 instance,
                 physical_device,
@@ -440,16 +479,25 @@ impl Scene3DVulkanPass {
                 v_bytes,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
             )?;
-            let (ib, ib_mem) = create_host_buffer_with_data(
+            let (ib, ib_mem) = match create_host_buffer_with_data(
                 instance,
                 physical_device,
                 device,
                 i_bytes,
                 vk::BufferUsageFlags::INDEX_BUFFER,
-            )?;
+            ) {
+                Ok(buffer) => buffer,
+                Err(err) => {
+                    unsafe {
+                        device.destroy_buffer(vb, None);
+                        device.free_memory(vb_mem, None);
+                    }
+                    return Err(err);
+                }
+            };
             let texture = if let Some(([w, h], ref rgba)) = m.base_color_texture {
                 if w > 0 && h > 0 && !rgba.is_empty() {
-                    Some(create_gpu_texture(
+                    match create_gpu_texture(
                         instance,
                         physical_device,
                         device,
@@ -461,7 +509,18 @@ impl Scene3DVulkanPass {
                         w,
                         h,
                         rgba,
-                    )?)
+                    ) {
+                        Ok(texture) => Some(texture),
+                        Err(err) => {
+                            unsafe {
+                                device.destroy_buffer(vb, None);
+                                device.free_memory(vb_mem, None);
+                                device.destroy_buffer(ib, None);
+                                device.free_memory(ib_mem, None);
+                            }
+                            return Err(err);
+                        }
+                    }
                 } else {
                     None
                 }
@@ -475,7 +534,9 @@ impl Scene3DVulkanPass {
                     vb_mem,
                     ib,
                     ib_mem,
-                    index_count: m.indices.len() as u32,
+                    index_count: u32::try_from(m.indices.len()).map_err(|_| {
+                        RhiError::InvalidInput(format!("mesh {} has too many indices", m.key))
+                    })?,
                     texture,
                 },
             );
@@ -492,6 +553,12 @@ impl Scene3DVulkanPass {
         frame_idx: usize,
         scene: &SceneFrameDrawData,
     ) -> Result<(), RhiError> {
+        if frame_idx >= self.ubo_buffers.len() || frame_idx >= self.debug_line_vbs.len() {
+            return Err(RhiError::InvalidInput(format!(
+                "scene frame index {frame_idx} is outside the configured frames in flight"
+            )));
+        }
+        self.validate_draw_data(scene)?;
         let (ubo_buf, ubo_mem, ubo_ds) = self.ubo_buffers[frame_idx];
         let _ = ubo_buf;
         let ubo_data = FrameUbo {
@@ -673,12 +740,22 @@ impl Scene3DVulkanPass {
                 let mut all_verts: Vec<LineVertex> = Vec::new();
                 let mut ranges: Vec<(u32, u32, [f32; 4])> = Vec::with_capacity(scene.debug_lines.len());
                 for list in &scene.debug_lines {
-                    let first = all_verts.len() as u32;
+                    let first = u32::try_from(all_verts.len()).map_err(|_| {
+                        RhiError::InvalidInput("debug line vertex count overflow".into())
+                    })?;
                     for &(a, b) in &list.segments {
+                        if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
+                            return Err(RhiError::InvalidInput(
+                                "debug line contains non-finite coordinates".into(),
+                            ));
+                        }
                         all_verts.push(LineVertex { pos: a });
                         all_verts.push(LineVertex { pos: b });
                     }
-                    let count = (all_verts.len() as u32) - first;
+                    let end = u32::try_from(all_verts.len()).map_err(|_| {
+                        RhiError::InvalidInput("debug line vertex count overflow".into())
+                    })?;
+                    let count = end - first;
                     if count > 0 {
                         ranges.push((first, count, list.color));
                     }
@@ -695,7 +772,10 @@ impl Scene3DVulkanPass {
                             device.destroy_buffer(old_b, None);
                             device.free_memory(old_m, None);
                         }
-                        let cap = needed.max(1024).next_power_of_two();
+                    let cap = needed
+                        .max(1024)
+                        .checked_next_power_of_two()
+                        .ok_or_else(|| RhiError::InvalidInput("debug line buffer is too large".into()))?;
                         let (b, m) = create_buffer(
                             instance,
                             physical_device,
@@ -708,7 +788,9 @@ impl Scene3DVulkanPass {
                         self.debug_line_vbs[frame_idx] = Some((b, m, cap));
                     }
 
-                    let (vb, vb_mem, _) = self.debug_line_vbs[frame_idx].unwrap();
+                    let (vb, vb_mem, _) = self.debug_line_vbs[frame_idx].ok_or_else(|| {
+                        RhiError::Surface("debug line buffer allocation failed".into())
+                    })?;
                     let ptr = device
                         .map_memory(vb_mem, 0, needed, vk::MemoryMapFlags::empty())
                         .map_err(|e| RhiError::Surface(format!("map debug_lines: {e}")))?;
@@ -743,6 +825,73 @@ impl Scene3DVulkanPass {
         Ok(())
     }
 
+    pub fn validate_draw_data(
+        &self,
+        frame_idx: usize,
+        scene: &SceneFrameDrawData,
+    ) -> Result<(), RhiError> {
+        if frame_idx >= self.ubo_buffers.len() || frame_idx >= self.debug_line_vbs.len() {
+            return Err(RhiError::InvalidInput(format!(
+                "scene frame index {frame_idx} is outside the configured frames in flight"
+            )));
+        }
+        if scene.view_proj.iter().flatten().any(|v| !v.is_finite())
+            || scene.camera_pos.iter().any(|v| !v.is_finite())
+            || scene.light_dir.iter().any(|v| !v.is_finite())
+            || scene.light_color.iter().any(|v| !v.is_finite())
+            || scene.point_light_pos.iter().any(|v| !v.is_finite())
+            || !scene.point_light_range.is_finite()
+            || scene.point_light_color.iter().any(|v| !v.is_finite())
+            || scene.clear_color.iter().any(|v| !v.is_finite())
+        {
+            return Err(RhiError::InvalidInput("scene frame contains non-finite values".into()));
+        }
+        for item in &scene.items {
+            if item.model.iter().flatten().any(|v| !v.is_finite())
+                || item.base_color.iter().any(|v| !v.is_finite())
+                || !item.metallic.is_finite()
+                || !item.roughness.is_finite()
+                || item.bounds_min.iter().any(|v| !v.is_finite())
+                || item.bounds_max.iter().any(|v| !v.is_finite())
+            {
+                return Err(RhiError::InvalidInput(format!(
+                    "scene draw item for mesh {} contains non-finite values",
+                    item.mesh_key
+                )));
+            }
+            if item.bounds_min.iter().zip(item.bounds_max.iter()).any(|(min, max)| min > max) {
+                return Err(RhiError::InvalidInput(format!(
+                    "scene draw item for mesh {} has inverted bounds",
+                    item.mesh_key
+                )));
+            }
+        }
+        let debug_vertex_count = scene
+            .debug_lines
+            .iter()
+            .try_fold(0usize, |count, list| {
+                if list.color.iter().any(|v| !v.is_finite()) {
+                    return None;
+                }
+                if list
+                    .segments
+                    .iter()
+                    .flat_map(|(a, b)| a.iter().chain(b.iter()))
+                    .any(|v| !v.is_finite())
+                {
+                    return None;
+                }
+                count.checked_add(list.segments.len().checked_mul(2)?)
+            })
+            .ok_or_else(|| RhiError::InvalidInput("invalid or oversized debug line data".into()))?;
+        if debug_vertex_count > u32::MAX as usize
+            || debug_vertex_count.checked_mul(size_of::<LineVertex>()).is_none()
+        {
+            return Err(RhiError::InvalidInput("debug line data exceeds Vulkan limits".into()));
+        }
+        Ok(())
+    }
+
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
             for (b, m, _) in self.debug_line_vbs.drain(..).flatten() {
@@ -764,11 +913,11 @@ impl Scene3DVulkanPass {
                 device.destroy_buffer(m.ib, None);
                 device.free_memory(m.ib_mem, None);
             }
+            device.destroy_descriptor_pool(self.tex_descriptor_pool, None);
             device.destroy_image_view(self.white_texture.view, None);
             device.destroy_image(self.white_texture.image, None);
             device.free_memory(self.white_texture.mem, None);
             device.destroy_sampler(self.tex_sampler, None);
-            device.destroy_descriptor_pool(self.tex_descriptor_pool, None);
             device.destroy_descriptor_set_layout(self.tex_descriptor_set_layout, None);
             for (buf, mem, _) in self.ubo_buffers.drain(..) {
                 device.destroy_buffer(buf, None);
@@ -1240,9 +1389,19 @@ fn create_host_buffer_with_data(
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )?;
     unsafe {
-        let ptr = device
-            .map_memory(mem, 0, data.len() as vk::DeviceSize, vk::MemoryMapFlags::empty())
-            .map_err(|e| RhiError::Init(format!("map buffer: {e}")))?;
+        let ptr = match device.map_memory(
+            mem,
+            0,
+            data.len() as vk::DeviceSize,
+            vk::MemoryMapFlags::empty(),
+        ) {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                device.destroy_buffer(buf, None);
+                device.free_memory(mem, None);
+                return Err(RhiError::Init(format!("map buffer: {e}")));
+            }
+        };
         std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
         device.unmap_memory(mem);
     }

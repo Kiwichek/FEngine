@@ -14,6 +14,12 @@ fengine-rhi = { path = "../fengine-rhi" }
 fengine-scene = { path = "../fengine-scene" }
 fengine-script = { path = "../fengine-script" }
 fengine-vfs = { path = "../fengine-vfs" }
+gltf = { workspace = true }
+urlencoding = "2.1"
+serde_json = { workspace = true }
+image = { workspace = true }
+base64 = "0.13"
+libc = "0.2"
 egui = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }

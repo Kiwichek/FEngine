@@ -46,6 +46,9 @@ pub enum Format {
 /// Describes an image data source.
 #[derive(Clone, Debug)]
 pub enum Source<'a> {
+    /// Image data is missing or references an invalid buffer view.
+    Invalid,
+
     /// Image data is contained in a buffer view.
     View {
         /// The buffer view containing the encoded image data.
@@ -121,13 +124,23 @@ impl<'a> Image<'a> {
     /// Returns the image data source.
     pub fn source(&self) -> Source<'a> {
         if let Some(index) = self.json.buffer_view.as_ref() {
-            let view = self.document.views().nth(index.value()).unwrap();
-            let mime_type = self.json.mime_type.as_ref().map(|x| x.0.as_str()).unwrap();
-            Source::View { view, mime_type }
+            match (
+                self.document.views().nth(index.value()),
+                self.json.mime_type.as_ref(),
+            ) {
+                (Some(view), Some(mime_type)) => Source::View {
+                    view,
+                    mime_type: mime_type.0.as_str(),
+                },
+                _ => Source::Invalid,
+            }
         } else {
-            let uri = self.json.uri.as_ref().unwrap();
-            let mime_type = self.json.mime_type.as_ref().map(|x| x.0.as_str());
-            Source::Uri { uri, mime_type }
+            if let Some(uri) = self.json.uri.as_ref() {
+                let mime_type = self.json.mime_type.as_ref().map(|x| x.0.as_str());
+                Source::Uri { uri, mime_type }
+            } else {
+                Source::Invalid
+            }
         }
     }
 

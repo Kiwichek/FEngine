@@ -13,6 +13,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }
+libc = "0.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk = { workspace = true }

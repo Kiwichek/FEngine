@@ -12,6 +12,7 @@ fengine-audio = { path = "../fengine-audio" }
 fengine-script = { path = "../fengine-script" }
 fengine-ui = { path = "../fengine-ui" }
 fengine-vfs = { path = "../fengine-vfs" }
+gltf = { workspace = true }
 egui = { workspace = true }
 egui_dock = { workspace = true }
 transform-gizmo-egui = { workspace = true }
@@ -19,5 +20,6 @@ egui-snarl = { workspace = true }
 rfd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+libc = "0.2"
 log = { workspace = true }
 env_logger = { workspace = true }

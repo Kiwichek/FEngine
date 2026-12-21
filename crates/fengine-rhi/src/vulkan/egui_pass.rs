@@ -262,18 +262,38 @@ impl EguiVulkanPass {
         updates: &[UiTextureUpdate],
         frees: &[u64],
     ) -> Result<(), RhiError> {
+        // Validate the byte ranges before freeing any existing textures. Texture data comes
+        // from UI integrations and is later consumed by Vulkan copy commands.
+        for update in updates {
+            let expected = rgba8_len(update.size).ok_or_else(|| {
+                RhiError::InvalidInput(format!("texture {} dimensions overflow", update.id))
+            })?;
+            if update.size[0] == 0 || update.size[1] == 0 || update.rgba8.len() != expected {
+                return Err(RhiError::InvalidInput(format!(
+                    "texture {} has dimensions {:?} but {} RGBA bytes (expected {})",
+                    update.id,
+                    update.size,
+                    update.rgba8.len(),
+                    expected
+                )));
+            }
+        }
         if !frees.is_empty() || updates.iter().any(|u| self.textures.contains_key(&u.id)) {
             unsafe {
-                let _ = device.device_wait_idle();
+                device
+                    .device_wait_idle()
+                    .map_err(|e| RhiError::Surface(format!("device_wait_idle: {e}")))?;
             }
         }
         for tex_id in frees {
             if let Some(tex) = self.textures.remove(tex_id) {
                 unsafe {
                     let _ = device.free_descriptor_sets(self.descriptor_pool, &[tex.descriptor_set]);
-                    device.destroy_image_view(tex.view, None);
-                    device.destroy_image(tex.image, None);
-                    device.free_memory(tex.memory, None);
+                    if tex.image != vk::Image::null() {
+                        device.destroy_image_view(tex.view, None);
+                        device.destroy_image(tex.image, None);
+                        device.free_memory(tex.memory, None);
+                    }
                 }
             }
         }
@@ -299,9 +319,20 @@ impl EguiVulkanPass {
         view: vk::ImageView,
         size: [u32; 2],
     ) -> Result<(), RhiError> {
+        if view == vk::ImageView::null() || size[0] == 0 || size[1] == 0 {
+            return Err(RhiError::InvalidInput(
+                "external texture view and dimensions must be non-zero".into(),
+            ));
+        }
+        if self.textures.contains_key(&id) {
+            unsafe {
+                device
+                    .device_wait_idle()
+                    .map_err(|e| RhiError::Surface(format!("device_wait_idle: {e}")))?;
+            }
+        }
         if let Some(old) = self.textures.remove(&id) {
             unsafe {
-                let _ = device.device_wait_idle();
                 let _ = device.free_descriptor_sets(self.descriptor_pool, &[old.descriptor_set]);
                 // External images are owned by the caller, only free descriptor_set if image is null.
                 if old.image != vk::Image::null() {
@@ -365,19 +396,41 @@ impl EguiVulkanPass {
 
         if let Some(pos) = upd.pos {
             if let Some(existing) = self.textures.get(&upd.id) {
+                let expected = rgba8_len(existing.size).ok_or_else(|| {
+                    RhiError::InvalidInput(format!("texture {} dimensions overflow", upd.id))
+                })?;
+                if existing.image == vk::Image::null() || existing.rgba8.len() != expected {
+                    return Err(RhiError::InvalidInput(format!(
+                        "texture {} cannot receive a partial update",
+                        upd.id
+                    )));
+                }
                 target_size = existing.size;
                 new_rgba = existing.rgba8.clone();
                 let [ox, oy] = pos;
                 let [pw, ph] = upd.size;
+                let right = ox.checked_add(pw).ok_or_else(|| {
+                    RhiError::InvalidInput(format!("texture {} update x range overflows", upd.id))
+                })?;
+                let bottom = oy.checked_add(ph).ok_or_else(|| {
+                    RhiError::InvalidInput(format!("texture {} update y range overflows", upd.id))
+                })?;
+                if right > target_size[0] || bottom > target_size[1] {
+                    return Err(RhiError::InvalidInput(format!(
+                        "texture {} partial update {:?}+{:?} exceeds {:?}",
+                        upd.id, pos, upd.size, target_size
+                    )));
+                }
                 let full_w = target_size[0];
                 for y in 0..ph {
                     for x in 0..pw {
-                        let dst_idx = (((oy + y) * full_w + (ox + x)) * 4) as usize;
-                        let src_idx = ((y * pw + x) * 4) as usize;
-                        if dst_idx + 4 <= new_rgba.len() && src_idx + 4 <= upd.rgba8.len() {
-                            new_rgba[dst_idx..dst_idx + 4]
-                                .copy_from_slice(&upd.rgba8[src_idx..src_idx + 4]);
-                        }
+                        let dst_idx = ((oy as usize + y as usize) * full_w as usize
+                            + ox as usize
+                            + x as usize)
+                            * 4;
+                        let src_idx = (y as usize * pw as usize + x as usize) * 4;
+                        new_rgba[dst_idx..dst_idx + 4]
+                            .copy_from_slice(&upd.rgba8[src_idx..src_idx + 4]);
                     }
                 }
             } else {
@@ -391,15 +444,20 @@ impl EguiVulkanPass {
         if let Some(old) = self.textures.remove(&upd.id) {
             unsafe {
                 let _ = device.free_descriptor_sets(self.descriptor_pool, &[old.descriptor_set]);
-                device.destroy_image_view(old.view, None);
-                device.destroy_image(old.image, None);
-                device.free_memory(old.memory, None);
+                if old.image != vk::Image::null() {
+                    device.destroy_image_view(old.view, None);
+                    device.destroy_image(old.image, None);
+                    device.free_memory(old.memory, None);
+                }
             }
         }
 
         let [w, h] = target_size;
         if w == 0 || h == 0 {
-            return Ok(());
+            return Err(RhiError::InvalidInput(format!(
+                "texture {} has zero dimensions",
+                upd.id
+            )));
         }
 
         let image_info = vk::ImageCreateInfo::default()
@@ -420,38 +478,83 @@ impl EguiVulkanPass {
         let image = unsafe { device.create_image(&image_info, None) }
             .map_err(|e| RhiError::Init(format!("create_image: {e}")))?;
         let req = unsafe { device.get_image_memory_requirements(image) };
-        let mem_idx = find_memory_type(
+        let mem_idx = match find_memory_type(
             instance,
             physical_device,
             req.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )?;
+        ) {
+            Ok(idx) => idx,
+            Err(err) => {
+                unsafe { device.destroy_image(image, None) };
+                return Err(err);
+            }
+        };
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(mem_idx);
-        let memory = unsafe { device.allocate_memory(&alloc_info, None) }
-            .map_err(|e| RhiError::Init(format!("allocate_memory image: {e}")))?;
-        unsafe { device.bind_image_memory(image, memory, 0) }
-            .map_err(|e| RhiError::Init(format!("bind_image_memory: {e}")))?;
+        let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
+            Ok(memory) => memory,
+            Err(e) => {
+                unsafe { device.destroy_image(image, None) };
+                return Err(RhiError::Init(format!("allocate_memory image: {e}")));
+            }
+        };
+        if let Err(e) = unsafe { device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return Err(RhiError::Init(format!("bind_image_memory: {e}")));
+        }
 
         // Upload via staging buffer
-        let staging = create_buffer(
+        let staging = match create_buffer(
             instance,
             physical_device,
             device,
             new_rgba.len() as vk::DeviceSize,
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
+        ) {
+            Ok(staging) => staging,
+            Err(err) => {
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(err);
+            }
+        };
         unsafe {
-            let ptr = device
-                .map_memory(staging.memory, 0, staging.size, vk::MemoryMapFlags::empty())
-                .map_err(|e| RhiError::Init(format!("map_memory staging: {e}")))?;
+            let ptr = match device.map_memory(
+                staging.memory,
+                0,
+                staging.size,
+                vk::MemoryMapFlags::empty(),
+            ) {
+                Ok(ptr) => ptr,
+                Err(e) => {
+                    device.destroy_buffer(staging.buffer, None);
+                    device.free_memory(staging.memory, None);
+                    device.destroy_image(image, None);
+                    device.free_memory(memory, None);
+                    return Err(RhiError::Init(format!("map_memory staging: {e}")));
+                }
+            };
             std::ptr::copy_nonoverlapping(new_rgba.as_ptr(), ptr as *mut u8, new_rgba.len());
             device.unmap_memory(staging.memory);
         }
 
-        upload_image_data(device, command_pool, queue, staging.buffer, image, w, h)?;
+        if let Err(err) = upload_image_data(device, command_pool, queue, staging.buffer, image, w, h) {
+            unsafe {
+                device.destroy_buffer(staging.buffer, None);
+                device.free_memory(staging.memory, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            return Err(err);
+        }
 
         unsafe {
             device.destroy_buffer(staging.buffer, None);
@@ -469,15 +572,32 @@ impl EguiVulkanPass {
                 base_array_layer: 0,
                 layer_count: 1,
             });
-        let view = unsafe { device.create_image_view(&view_info, None) }
-            .map_err(|e| RhiError::Init(format!("create_image_view: {e}")))?;
+        let view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(e) => {
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(RhiError::Init(format!("create_image_view: {e}")));
+            }
+        };
 
         let set_layouts = [self.descriptor_set_layout];
         let alloc_ds = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.descriptor_pool)
             .set_layouts(&set_layouts);
-        let descriptor_set = unsafe { device.allocate_descriptor_sets(&alloc_ds) }
-            .map_err(|e| RhiError::Init(format!("allocate_descriptor_sets: {e}")))?[0];
+        let descriptor_set = match unsafe { device.allocate_descriptor_sets(&alloc_ds) } {
+            Ok(sets) => sets[0],
+            Err(e) => {
+                unsafe {
+                    device.destroy_image_view(view, None);
+                    device.destroy_image(image, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(RhiError::Init(format!("allocate_descriptor_sets: {e}")));
+            }
+        };
 
         let img_info = [vk::DescriptorImageInfo::default()
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -521,6 +641,7 @@ impl EguiVulkanPass {
         extent: vk::Extent2D,
         ui: &UiFrameDrawData,
     ) -> Result<(), RhiError> {
+        self.validate_draw_data(frame_idx, ui)?;
         if ui.meshes.is_empty() {
             return Ok(());
         }
@@ -535,8 +656,16 @@ impl EguiVulkanPass {
             return Ok(());
         }
 
-        let v_bytes = (all_vertices.len() * size_of::<UiVertex>()) as vk::DeviceSize;
-        let i_bytes = (all_indices.len() * size_of::<u32>()) as vk::DeviceSize;
+        let v_bytes = all_vertices
+            .len()
+            .checked_mul(size_of::<UiVertex>())
+            .ok_or_else(|| RhiError::InvalidInput("UI vertex buffer size overflow".into()))?
+            as vk::DeviceSize;
+        let i_bytes = all_indices
+            .len()
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| RhiError::InvalidInput("UI index buffer size overflow".into()))?
+            as vk::DeviceSize;
 
         ensure_host_buffer(
             instance,
@@ -606,10 +735,10 @@ impl EguiVulkanPass {
 
             for mesh in &ui.meshes {
                 if let Some(tex) = self.textures.get(&mesh.texture_id) {
-                    let min_x = (mesh.clip_rect[0].max(0.0) as i32).min(extent.width as i32);
-                    let min_y = (mesh.clip_rect[1].max(0.0) as i32).min(extent.height as i32);
-                    let max_x = (mesh.clip_rect[2].max(0.0) as i32).min(extent.width as i32);
-                    let max_y = (mesh.clip_rect[3].max(0.0) as i32).min(extent.height as i32);
+                    let min_x = mesh.clip_rect[0].max(0.0).min(extent.width as f32) as i32;
+                    let min_y = mesh.clip_rect[1].max(0.0).min(extent.height as f32) as i32;
+                    let max_x = mesh.clip_rect[2].max(0.0).min(extent.width as f32) as i32;
+                    let max_y = mesh.clip_rect[3].max(0.0).min(extent.height as f32) as i32;
 
                     if max_x > min_x && max_y > min_y {
                         let scissor = vk::Rect2D {
@@ -643,6 +772,49 @@ impl EguiVulkanPass {
             }
         }
 
+        Ok(())
+    }
+
+    /// Checks UI draw data and buffer count conversions without recording GPU commands.
+    pub fn validate_draw_data(&self, frame_idx: usize, ui: &UiFrameDrawData) -> Result<(), RhiError> {
+        if frame_idx >= self.vertex_buffers.len() || frame_idx >= self.index_buffers.len() {
+            return Err(RhiError::InvalidInput(format!(
+                "UI frame index {frame_idx} is outside the configured frames in flight"
+            )));
+        }
+        if ui.meshes.is_empty() {
+            return Ok(());
+        }
+
+        if ui.screen_size_points.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(RhiError::InvalidInput(
+                "UI screen size must be finite and positive".to_string(),
+            ));
+        }
+        let mut total_vertices = 0usize;
+        let mut total_indices = 0usize;
+        for mesh in &ui.meshes {
+            if mesh.clip_rect.iter().any(|v| !v.is_finite()) {
+                return Err(RhiError::InvalidInput("UI clip rectangle is not finite".into()));
+            }
+            if mesh.indices.iter().any(|&i| i as usize >= mesh.vertices.len()) {
+                return Err(RhiError::InvalidInput(format!(
+                    "UI mesh for texture {} contains an out-of-range index",
+                    mesh.texture_id
+                )));
+            }
+            total_vertices = total_vertices.checked_add(mesh.vertices.len()).ok_or_else(|| {
+                RhiError::InvalidInput("UI vertex count overflow".to_string())
+            })?;
+            total_indices = total_indices.checked_add(mesh.indices.len()).ok_or_else(|| {
+                RhiError::InvalidInput("UI index count overflow".to_string())
+            })?;
+        }
+        if total_vertices > i32::MAX as usize || total_indices > u32::MAX as usize {
+            return Err(RhiError::InvalidInput(
+                "UI geometry exceeds Vulkan draw count limits".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -691,7 +863,10 @@ fn ensure_host_buffer(
                 device.free_memory(old.memory, None);
             }
         }
-        let alloc_size = required.max(1024).next_power_of_two();
+        let alloc_size = required
+            .max(1024)
+            .checked_next_power_of_two()
+            .ok_or_else(|| RhiError::InvalidInput("UI buffer size is too large".into()))?;
         *slot = Some(create_buffer(
             instance,
             physical_device,
@@ -719,14 +894,30 @@ fn create_buffer(
     let buffer = unsafe { device.create_buffer(&info, None) }
         .map_err(|e| RhiError::Init(format!("create_buffer: {e}")))?;
     let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let mem_idx = find_memory_type(instance, physical_device, req.memory_type_bits, props)?;
+    let mem_idx = match find_memory_type(instance, physical_device, req.memory_type_bits, props) {
+        Ok(idx) => idx,
+        Err(err) => {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(err);
+        }
+    };
     let alloc_info = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size)
         .memory_type_index(mem_idx);
-    let memory = unsafe { device.allocate_memory(&alloc_info, None) }
-        .map_err(|e| RhiError::Init(format!("allocate_memory buffer: {e}")))?;
-    unsafe { device.bind_buffer_memory(buffer, memory, 0) }
-        .map_err(|e| RhiError::Init(format!("bind_buffer_memory: {e}")))?;
+    let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
+        Ok(memory) => memory,
+        Err(e) => {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(RhiError::Init(format!("allocate_memory buffer: {e}")));
+        }
+    };
+    if let Err(e) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+        unsafe {
+            device.free_memory(memory, None);
+            device.destroy_buffer(buffer, None);
+        }
+        return Err(RhiError::Init(format!("bind_buffer_memory: {e}")));
+    }
 
     Ok(GpuBuffer {
         buffer,
@@ -864,4 +1055,22 @@ fn upload_image_data(
         device.free_command_buffers(command_pool, &[cmd]);
     }
     Ok(())
+}
+
+fn rgba8_len(size: [u32; 2]) -> Option<usize> {
+    (size[0] as usize)
+        .checked_mul(size[1] as usize)?
+        .checked_mul(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rgba8_len;
+
+    #[test]
+    fn rgba8_byte_count_checks_overflow() {
+        assert_eq!(rgba8_len([2, 3]), Some(24));
+        assert_eq!(rgba8_len([0, 3]), Some(0));
+        assert_eq!(rgba8_len([u32::MAX, u32::MAX]), None);
+    }
 }

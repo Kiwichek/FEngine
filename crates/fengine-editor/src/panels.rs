@@ -824,13 +824,35 @@ pub fn show_asset_browser(
     state: &mut AssetBrowserState,
     vfs: &VfsManager,
 ) -> AssetAction {
+    let current_is_safe = crate::path_safety::safe_project_abs_path(
+        vfs.project_root(),
+        &state.current_dir,
+    )
+    .is_some_and(|path| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+    });
+    if !current_is_safe {
+        state.selected_paths.clear();
+        state.pending_delete.clear();
+        if let Some(root) = crate::path_safety::canonical_project_root(vfs.project_root()) {
+            state.current_dir = root;
+            state.needs_refresh = true;
+        } else {
+            // Do not refresh through a project root that was replaced by a
+            // symlink; WalkDir would otherwise scan the link target.
+            state.entries.clear();
+            state.needs_refresh = false;
+            return AssetAction::None;
+        }
+    }
     if state.needs_refresh {
         state.refresh(vfs);
     }
 
     let mut action = AssetAction::None;
     ui.horizontal(|ui| {
-        if ui.button("⬆ Up").clicked() && state.current_dir != vfs.project_root {
+        if ui.button("⬆ Up").clicked() && state.current_dir.as_path() != vfs.project_root() {
             if let Some(parent) = state.current_dir.parent() {
                 state.current_dir = parent.to_path_buf();
                 state.needs_refresh = true;
@@ -844,52 +866,72 @@ pub fn show_asset_browser(
         ui.add(egui::TextEdit::singleline(&mut state.new_item_name).desired_width(110.0));
         if ui.button("+ Folder").clicked() {
             let name = state.new_item_name.trim();
-            if !name.is_empty() {
-                let target = state.current_dir.join(name);
-                if let Err(err) = std::fs::create_dir_all(&target) {
-                    log::error!("Create folder failed: {err}");
-                } else {
+            match crate::path_safety::create_project_directory(
+                vfs.project_root(),
+                &state.current_dir,
+                name,
+            ) {
+                Ok(target) => {
                     log::info!("Created folder {}", target.display());
                     state.needs_refresh = true;
                 }
+                Err(err) => log::error!("Create folder failed: {err}"),
             }
         }
         if ui.button("+ Luau").clicked() {
             let raw = state.new_item_name.trim();
-            if !raw.is_empty() {
+            if crate::path_safety::safe_file_name_component(raw) {
                 let file_name = if raw.ends_with(".luau") {
                     raw.to_string()
                 } else {
                     format!("{raw}.luau")
                 };
-                let target = state.current_dir.join(&file_name);
                 let template = format!(
                     "-- {file_name}\n\nfunction on_init()\n    engine.log(\"{file_name} initialized\")\nend\n\nfunction on_update(dt: number)\nend\n"
                 );
-                if let Err(err) = std::fs::write(&target, template) {
-                    log::error!("Create script failed: {err}");
-                } else {
+                match crate::path_safety::create_project_file(
+                    vfs.project_root(),
+                    &state.current_dir,
+                    &file_name,
+                    template.as_bytes(),
+                ) {
+                    Ok(target) => {
                     log::info!("Created script {}", target.display());
                     state.needs_refresh = true;
+                    }
+                    Err(err) => log::error!("Create script failed: {err}"),
                 }
+            } else {
+                log::error!("Script name must be a safe single file name");
             }
         }
         if ui.button("+ Scene").clicked() {
             let raw = state.new_item_name.trim();
-            if !raw.is_empty() {
+            if crate::path_safety::safe_file_name_component(raw) {
                 let file_name = if raw.ends_with(".fscene.json") || raw.ends_with(".json") {
                     raw.to_string()
                 } else {
                     format!("{raw}.fscene.json")
                 };
-                let target = state.current_dir.join(&file_name);
                 let empty_scene = SceneWorld::new();
-                if let Err(err) = empty_scene.save_json(&target) {
-                    log::error!("Create scene failed: {err}");
-                } else {
+                let result = crate::scene_io::serialize_scene(&empty_scene).and_then(|json| {
+                    crate::path_safety::create_project_file(
+                        vfs.project_root(),
+                        &state.current_dir,
+                        &file_name,
+                        json.as_bytes(),
+                    )
+                    .map_err(|error| error.to_string())
+                });
+                match result {
+                    Ok(target) => {
                     log::info!("Created scene {}", target.display());
                     state.needs_refresh = true;
+                    }
+                    Err(err) => log::error!("Create scene failed: {err}"),
                 }
+            } else {
+                log::error!("Scene name must be a safe single file name");
             }
         }
         ui.separator();
@@ -918,7 +960,7 @@ pub fn show_asset_browser(
             "Dir: {}",
             state
                 .current_dir
-                .strip_prefix(&vfs.project_root)
+                .strip_prefix(vfs.project_root())
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| ".".to_string())
         ))
@@ -996,9 +1038,16 @@ pub fn show_asset_browser(
                 if btn.double_clicked() {
                     match entry.kind {
                         AssetKind::Directory => {
-                            state.current_dir = entry.abs_path.clone();
-                            state.selected_paths.clear();
-                            state.needs_refresh = true;
+                            if let Some(path) = crate::path_safety::safe_project_abs_path(
+                                vfs.project_root(),
+                                &entry.abs_path,
+                            ) {
+                                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+                                    state.current_dir = path;
+                                    state.selected_paths.clear();
+                                    state.needs_refresh = true;
+                                }
+                            }
                         }
                         AssetKind::Model => action = AssetAction::ImportGltf(entry.abs_path.clone()),
                         AssetKind::Scene => action = AssetAction::OpenScene(entry.abs_path.clone()),
@@ -1020,9 +1069,16 @@ pub fn show_asset_browser(
                     if ui.button(open_label).clicked() {
                         match entry.kind {
                             AssetKind::Directory => {
-                                state.current_dir = entry.abs_path.clone();
-                                state.selected_paths.clear();
-                                state.needs_refresh = true;
+                                if let Some(path) = crate::path_safety::safe_project_abs_path(
+                                    vfs.project_root(),
+                                    &entry.abs_path,
+                                ) {
+                                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+                                        state.current_dir = path;
+                                        state.selected_paths.clear();
+                                        state.needs_refresh = true;
+                                    }
+                                }
                             }
                             AssetKind::Model => {
                                 action = AssetAction::ImportGltf(entry.abs_path.clone());
@@ -1142,11 +1198,11 @@ pub fn show_asset_browser(
                         .clicked()
                     {
                         for target in &targets {
-                            let res = if target.is_dir {
-                                std::fs::remove_dir_all(&target.abs_path)
-                            } else {
-                                std::fs::remove_file(&target.abs_path)
-                            };
+                            let res = crate::path_safety::delete_project_entry(
+                                vfs.project_root(),
+                                &target.abs_path,
+                                target.is_dir,
+                            );
                             match res {
                                 Ok(()) => {
                                     log::info!("Deleted {}", target.abs_path.display());

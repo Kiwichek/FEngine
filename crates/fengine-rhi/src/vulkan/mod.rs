@@ -134,7 +134,6 @@ impl VulkanContext {
             .map_err(|e| RhiError::Init(format!("allocate_command_buffers: {e}")))?;
 
         let mut image_available_semaphores = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
-        let mut render_finished_semaphores = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         let mut in_flight_fences = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
 
         let sem_info = vk::SemaphoreCreateInfo::default();
@@ -146,17 +145,21 @@ impl VulkanContext {
                         .create_semaphore(&sem_info, None)
                         .map_err(|e| RhiError::Init(format!("create_semaphore: {e}")))?,
                 );
-                render_finished_semaphores.push(
-                    device
-                        .create_semaphore(&sem_info, None)
-                        .map_err(|e| RhiError::Init(format!("create_semaphore: {e}")))?,
-                );
                 in_flight_fences.push(
                     device
                         .create_fence(&fence_info, None)
                         .map_err(|e| RhiError::Init(format!("create_fence: {e}")))?,
                 );
             }
+        }
+        // A present wait may outlive the render fence. Associate render-finished
+        // semaphores with swapchain images so each is reused only after reacquisition.
+        let mut render_finished_semaphores = Vec::with_capacity(swapchain_image_views.len());
+        for _ in &swapchain_image_views {
+            render_finished_semaphores.push(
+                unsafe { device.create_semaphore(&sem_info, None) }
+                    .map_err(|e| RhiError::Init(format!("create render semaphore: {e}")))?,
+            );
         }
 
         let mut egui_pass = EguiVulkanPass::new(
@@ -221,16 +224,10 @@ impl VulkanContext {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        self.window_width = width;
-        self.window_height = height;
         unsafe {
-            let _ = self.device.device_wait_idle();
-            for fb in self.framebuffers.drain(..) {
-                self.device.destroy_framebuffer(fb, None);
-            }
-            for iv in self.swapchain_image_views.drain(..) {
-                self.device.destroy_image_view(iv, None);
-            }
+            self.device
+                .device_wait_idle()
+                .map_err(|e| RhiError::Surface(format!("device_wait_idle during resize: {e}")))?;
         }
 
         let old_swapchain = self.swapchain;
@@ -242,10 +239,61 @@ impl VulkanContext {
             &self.swapchain_loader,
             width,
             height,
-            old_swapchain,
+            // Keep the current swapchain usable until every replacement resource has
+            // been created successfully. Passing old_swapchain retires it at creation.
+            vk::SwapchainKHR::null(),
         )?;
 
+        let framebuffers = match create_framebuffers(
+            &self.device,
+            self.render_pass,
+            &image_views,
+            extent,
+        ) {
+            Ok(framebuffers) => framebuffers,
+            Err(err) => {
+                unsafe {
+                    for view in image_views {
+                        self.device.destroy_image_view(view, None);
+                    }
+                    self.swapchain_loader.destroy_swapchain(swapchain, None);
+                }
+                return Err(err);
+            }
+        };
+        let sem_info = vk::SemaphoreCreateInfo::default();
+        let mut render_finished_semaphores = Vec::with_capacity(image_views.len());
+        for _ in &image_views {
+            match unsafe { self.device.create_semaphore(&sem_info, None) } {
+                Ok(semaphore) => render_finished_semaphores.push(semaphore),
+                Err(e) => {
+                    unsafe {
+                        for semaphore in render_finished_semaphores.drain(..) {
+                            self.device.destroy_semaphore(semaphore, None);
+                        }
+                        for fb in framebuffers {
+                            self.device.destroy_framebuffer(fb, None);
+                        }
+                        for view in image_views {
+                            self.device.destroy_image_view(view, None);
+                        }
+                        self.swapchain_loader.destroy_swapchain(swapchain, None);
+                    }
+                    return Err(RhiError::Surface(format!("create render semaphore: {e}")));
+                }
+            }
+        }
+
         unsafe {
+            for fb in self.framebuffers.drain(..) {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            for iv in self.swapchain_image_views.drain(..) {
+                self.device.destroy_image_view(iv, None);
+            }
+            for semaphore in self.render_finished_semaphores.drain(..) {
+                self.device.destroy_semaphore(semaphore, None);
+            }
             self.swapchain_loader.destroy_swapchain(old_swapchain, None);
         }
 
@@ -253,12 +301,10 @@ impl VulkanContext {
         self.swapchain_format = format;
         self.swapchain_extent = extent;
         self.swapchain_image_views = image_views;
-        self.framebuffers = create_framebuffers(
-            &self.device,
-            self.render_pass,
-            &self.swapchain_image_views,
-            self.swapchain_extent,
-        )?;
+        self.framebuffers = framebuffers;
+        self.render_finished_semaphores = render_finished_semaphores;
+        self.window_width = width;
+        self.window_height = height;
 
         Ok(())
     }
@@ -273,9 +319,7 @@ impl VulkanContext {
         if window_size[0] == 0 || window_size[1] == 0 {
             return Ok(());
         }
-        if self.swapchain_extent.width != window_size[0]
-            || self.swapchain_extent.height != window_size[1]
-        {
+        if self.window_width != window_size[0] || self.window_height != window_size[1] {
             self.resize(window_size[0], window_size[1])?;
         }
         if self.swapchain_extent.width == 0 || self.swapchain_extent.height == 0 {
@@ -283,32 +327,28 @@ impl VulkanContext {
         }
 
         let frame = self.current_frame;
+        if self.in_flight_fences[frame] == vk::Fence::null() {
+            let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+            self.in_flight_fences[frame] = unsafe { self.device.create_fence(&fence_info, None) }
+                .map_err(|e| RhiError::Surface(format!("recreate frame fence: {e}")))?;
+        }
         let fence = self.in_flight_fences[frame];
         let img_avail = self.image_available_semaphores[frame];
-        let render_done = self.render_finished_semaphores[frame];
         let cmd = self.command_buffers[frame];
 
         unsafe {
             self.device
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(|e| RhiError::Surface(format!("wait_for_fences: {e}")))?;
+            self.device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| RhiError::Surface(format!("reset_command_buffer: {e}")))?;
         }
 
-        let acquire = unsafe {
-            self.swapchain_loader.acquire_next_image(
-                self.swapchain,
-                u64::MAX,
-                img_avail,
-                vk::Fence::null(),
-            )
-        };
-        let image_index = match acquire {
-            Ok((idx, _)) => idx,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                return Ok(());
-            }
-            Err(e) => return Err(RhiError::Surface(format!("acquire_next_image: {e}"))),
-        };
+        if let Some(scene) = scene_data {
+            self.scene_pass.validate_draw_data(frame, scene)?;
+        }
+        self.egui_pass.validate_draw_data(frame, ui_data)?;
 
         if let Some(scene) = scene_data {
             if self.scene_pass.ensure_size(
@@ -345,63 +385,49 @@ impl VulkanContext {
             &ui_data.textures_free,
         )?;
 
-        unsafe {
-            self.device
-                .reset_fences(&[fence])
-                .map_err(|e| RhiError::Surface(format!("reset_fences: {e}")))?;
-            self.device
-                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| RhiError::Surface(format!("reset_command_buffer: {e}")))?;
-
-            let begin_info = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device
-                .begin_command_buffer(cmd, &begin_info)
-                .map_err(|e| RhiError::Surface(format!("begin_command_buffer: {e}")))?;
-
-            if let Some(scene) = scene_data {
-                self.scene_pass.record_commands(
-                    &self.instance,
-                    self.physical_device,
-                    &self.device,
-                    cmd,
-                    frame,
-                    scene,
-                )?;
+        let acquire = unsafe {
+            self.swapchain_loader.acquire_next_image(
+                self.swapchain,
+                u64::MAX,
+                img_avail,
+                vk::Fence::null(),
+            )
+        };
+        let (image_index, acquire_suboptimal) = match acquire {
+            Ok((idx, suboptimal)) => (idx, suboptimal),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.resize(self.window_width, self.window_height)?;
+                return Ok(());
             }
+            Err(e) => return Err(RhiError::Surface(format!("acquire_next_image: {e}"))),
+        };
+        let Some(framebuffer) = self.framebuffers.get(image_index as usize).copied() else {
+            self.recover_acquired_frame(frame, image_index as usize)?;
+            return Err(RhiError::Surface(format!(
+                "acquired swapchain image index {image_index} is out of range"
+            )));
+        };
 
-            let clear_values = [vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: clear_color,
-                },
-            }];
-            let rp_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(self.render_pass)
-                .framebuffer(self.framebuffers[image_index as usize])
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: self.swapchain_extent,
-                })
-                .clear_values(&clear_values);
+        if let Err(err) = self.record_acquired_frame(
+            cmd,
+            frame,
+            framebuffer,
+            clear_color,
+            scene_data,
+            ui_data,
+        ) {
+            self.recover_acquired_frame(frame, image_index as usize)?;
+            return Err(err);
+        }
 
-            self.device
-                .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+        let Some(render_done) = self.render_finished_semaphores.get(image_index as usize).copied() else {
+            self.recover_acquired_frame(frame, image_index as usize)?;
+            return Err(RhiError::Surface(format!(
+                "acquired swapchain image index {image_index} has no present semaphore"
+            )));
+        };
 
-            self.egui_pass.record_commands(
-                &self.instance,
-                self.physical_device,
-                &self.device,
-                cmd,
-                frame,
-                self.swapchain_extent,
-                ui_data,
-            )?;
-
-            self.device.cmd_end_render_pass(cmd);
-            self.device
-                .end_command_buffer(cmd)
-                .map_err(|e| RhiError::Surface(format!("end_command_buffer: {e}")))?;
-
+        unsafe {
             let wait_sems = [img_avail];
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
             let cmds = [cmd];
@@ -411,9 +437,24 @@ impl VulkanContext {
                 .wait_dst_stage_mask(&wait_stages)
                 .command_buffers(&cmds)
                 .signal_semaphores(&sig_sems)];
-            self.device
-                .queue_submit(self.graphics_queue, &submit_info, fence)
-                .map_err(|e| RhiError::Surface(format!("queue_submit: {e}")))?;
+            if let Err(e) = self.device.reset_fences(&[fence]) {
+                self.recover_acquired_frame(frame, image_index as usize)?;
+                return Err(RhiError::Surface(format!("reset_fences: {e}")));
+            }
+            if let Err(e) = self.device.queue_submit(self.graphics_queue, &submit_info, fence) {
+                // A failed submit will not signal the reset fence. Replace it with a
+                // signaled fence so a later frame cannot wait forever on this slot.
+                let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+                if let Ok(replacement) = self.device.create_fence(&fence_info, None) {
+                    self.device.destroy_fence(fence, None);
+                    self.in_flight_fences[frame] = replacement;
+                } else {
+                    self.device.destroy_fence(fence, None);
+                    self.in_flight_fences[frame] = vk::Fence::null();
+                }
+                self.recover_acquired_frame(frame, image_index as usize)?;
+                return Err(RhiError::Surface(format!("queue_submit: {e}")));
+            }
 
             let swapchains = [self.swapchain];
             let indices = [image_index];
@@ -426,18 +467,120 @@ impl VulkanContext {
                 .swapchain_loader
                 .queue_present(self.graphics_queue, &present_info)
             {
-                Ok(false) => {}
-                Ok(true)
+                Ok(false) if !acquire_suboptimal => {}
+                Ok(true) | Ok(false)
                 | Err(vk::Result::ERROR_OUT_OF_DATE_KHR)
                 | Err(vk::Result::SUBOPTIMAL_KHR) => {
-                    let _ = self.resize(self.window_width, self.window_height);
+                    self.resize(self.window_width, self.window_height)?;
                 }
-                Err(e) => return Err(RhiError::Surface(format!("queue_present: {e}"))),
+                Err(e) => {
+                    self.recover_acquired_frame(frame, image_index as usize)?;
+                    return Err(RhiError::Surface(format!("queue_present: {e}")));
+                }
             }
         }
 
         self.current_frame = (self.current_frame + 1) % MAX_FRAMES_IN_FLIGHT;
         Ok(())
+    }
+
+    fn record_acquired_frame(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        frame: usize,
+        framebuffer: vk::Framebuffer,
+        clear_color: [f32; 4],
+        scene_data: Option<&SceneFrameDrawData>,
+        ui_data: &UiFrameDrawData,
+    ) -> Result<(), RhiError> {
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        unsafe {
+            self.device
+                .begin_command_buffer(cmd, &begin_info)
+                .map_err(|e| RhiError::Surface(format!("begin_command_buffer: {e}")))?;
+        }
+        if let Some(scene) = scene_data {
+            self.scene_pass.record_commands(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                cmd,
+                frame,
+                scene,
+            )?;
+        }
+        let clear_values = [vk::ClearValue {
+            color: vk::ClearColorValue { float32: clear_color },
+        }];
+        let rp_begin = vk::RenderPassBeginInfo::default()
+            .render_pass(self.render_pass)
+            .framebuffer(framebuffer)
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.swapchain_extent,
+            })
+            .clear_values(&clear_values);
+        unsafe {
+            self.device
+                .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+        }
+        self.egui_pass.record_commands(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            cmd,
+            frame,
+            self.swapchain_extent,
+            ui_data,
+        )?;
+        unsafe {
+            self.device.cmd_end_render_pass(cmd);
+            self.device
+                .end_command_buffer(cmd)
+                .map_err(|e| RhiError::Surface(format!("end_command_buffer: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn recover_acquired_frame(&mut self, frame: usize, image_index: usize) -> Result<(), RhiError> {
+        unsafe {
+            self.device
+                .device_wait_idle()
+                .map_err(|e| RhiError::Surface(format!("device_wait_idle after frame failure: {e}")))?;
+            self.device
+                .reset_command_buffer(
+                    self.command_buffers[frame],
+                    vk::CommandBufferResetFlags::empty(),
+                )
+                .map_err(|e| RhiError::Surface(format!("reset command buffer after frame failure: {e}")))?;
+        }
+        let info = vk::SemaphoreCreateInfo::default();
+        let image_available = unsafe { self.device.create_semaphore(&info, None) }
+            .map_err(|e| RhiError::Surface(format!("recreate image semaphore: {e}")))?;
+        let render_finished = match unsafe { self.device.create_semaphore(&info, None) } {
+            Ok(semaphore) => semaphore,
+            Err(e) => {
+                unsafe { self.device.destroy_semaphore(image_available, None) };
+                return Err(RhiError::Surface(format!("recreate render semaphore: {e}")));
+            }
+        };
+        unsafe {
+            self.device.destroy_semaphore(self.image_available_semaphores[frame], None);
+            if let Some(old) = self.render_finished_semaphores.get(image_index).copied() {
+                self.device.destroy_semaphore(old, None);
+            }
+        }
+        self.image_available_semaphores[frame] = image_available;
+        if let Some(slot) = self.render_finished_semaphores.get_mut(image_index) {
+            *slot = render_finished;
+        } else {
+            unsafe { self.device.destroy_semaphore(render_finished, None) };
+            return Err(RhiError::Surface(format!(
+                "cannot recover missing present semaphore for image {image_index}"
+            )));
+        }
+        self.resize(self.window_width, self.window_height)
     }
 }
 
@@ -445,8 +588,8 @@ impl Drop for VulkanContext {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
-            self.scene_pass.destroy(&self.device);
             self.egui_pass.destroy(&self.device);
+            self.scene_pass.destroy(&self.device);
             for f in self.in_flight_fences.drain(..) {
                 self.device.destroy_fence(f, None);
             }
@@ -521,14 +664,17 @@ fn create_swapchain(
             .map_err(|e| RhiError::Surface(format!("surface_formats: {e}")))?
     };
 
-    let surface_format = formats
+    let Some(surface_format) = formats
         .iter()
         .copied()
         .find(|f| {
             f.format == vk::Format::B8G8R8A8_SRGB
                 && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         })
-        .unwrap_or(formats[0]);
+        .or_else(|| formats.first().copied())
+    else {
+        return Err(RhiError::Surface("surface reports no supported formats".into()));
+    };
 
     let extent = if caps.current_extent.width != u32::MAX {
         caps.current_extent
@@ -562,8 +708,13 @@ fn create_swapchain(
     let swapchain = unsafe { swapchain_loader.create_swapchain(&sc_info, None) }
         .map_err(|e| RhiError::Surface(format!("create_swapchain: {e}")))?;
 
-    let images = unsafe { swapchain_loader.get_swapchain_images(swapchain) }
-        .map_err(|e| RhiError::Surface(format!("get_swapchain_images: {e}")))?;
+    let images = match unsafe { swapchain_loader.get_swapchain_images(swapchain) } {
+        Ok(images) => images,
+        Err(e) => {
+            unsafe { swapchain_loader.destroy_swapchain(swapchain, None) };
+            return Err(RhiError::Surface(format!("get_swapchain_images: {e}")));
+        }
+    };
 
     let mut image_views = Vec::with_capacity(images.len());
     for img in images {
@@ -578,8 +729,18 @@ fn create_swapchain(
                 base_array_layer: 0,
                 layer_count: 1,
             });
-        let view = unsafe { device.create_image_view(&view_info, None) }
-            .map_err(|e| RhiError::Surface(format!("create_image_view: {e}")))?;
+        let view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(e) => {
+                unsafe {
+                    for view in image_views.drain(..) {
+                        device.destroy_image_view(view, None);
+                    }
+                    swapchain_loader.destroy_swapchain(swapchain, None);
+                }
+                return Err(RhiError::Surface(format!("create_image_view: {e}")));
+            }
+        };
         image_views.push(view);
     }
 
@@ -639,8 +800,17 @@ fn create_framebuffers(
             .width(extent.width)
             .height(extent.height)
             .layers(1);
-        let fb = unsafe { device.create_framebuffer(&info, None) }
-            .map_err(|e| RhiError::Init(format!("create_framebuffer: {e}")))?;
+        let fb = match unsafe { device.create_framebuffer(&info, None) } {
+            Ok(fb) => fb,
+            Err(e) => {
+                unsafe {
+                    for fb in fbs.drain(..) {
+                        device.destroy_framebuffer(fb, None);
+                    }
+                }
+                return Err(RhiError::Init(format!("create_framebuffer: {e}")));
+            }
+        };
         fbs.push(fb);
     }
     Ok(fbs)

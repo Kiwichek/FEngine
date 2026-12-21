@@ -1,0 +1,2 @@
+# Cargo verifies vendored dependencies byte for byte on every platform.
+libs/** -text

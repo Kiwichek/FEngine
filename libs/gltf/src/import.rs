@@ -10,11 +10,14 @@ use std::path::Path;
 /// Return type of `import`.
 type Import = (Document, Vec<buffer::Data>, Vec<image::Data>);
 
+const MAX_IMPORT_RESOURCE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMPORT_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Represents the set of URI schemes the importer supports.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Scheme<'a> {
     /// `data:[<media type>];base64,<data>`.
-    Data(Option<&'a str>, &'a str),
+    Data(Option<&'a str>, &'a str, bool),
 
     /// `file:[//]<absolute file path>`.
     ///
@@ -26,20 +29,23 @@ enum Scheme<'a> {
 
     /// Placeholder for an unsupported URI scheme identifier.
     Unsupported,
+
+    /// URI percent encoding was malformed.
+    Invalid,
 }
 
 impl<'a> Scheme<'a> {
     fn parse(uri: &str) -> Scheme<'_> {
+        if let Some(rest) = uri.strip_prefix("data:") {
+            let Some((metadata, payload)) = rest.split_once(',') else {
+                return Scheme::Invalid;
+            };
+            let is_base64 = metadata.ends_with(";base64");
+            let mime = metadata.strip_suffix(";base64").unwrap_or(metadata);
+            return Scheme::Data((!mime.is_empty()).then_some(mime), payload, is_base64);
+        }
         if uri.contains(':') {
-            if let Some(rest) = uri.strip_prefix("data:") {
-                let mut it = rest.split(";base64,");
-
-                match (it.next(), it.next()) {
-                    (match0_opt, Some(match1)) => Scheme::Data(match0_opt, match1),
-                    (Some(match0), _) => Scheme::Data(None, match0),
-                    _ => Scheme::Unsupported,
-                }
-            } else if let Some(rest) = uri.strip_prefix("file://") {
+            if let Some(rest) = uri.strip_prefix("file://") {
                 Scheme::File(rest)
             } else if let Some(rest) = uri.strip_prefix("file:") {
                 Scheme::File(rest)
@@ -47,7 +53,10 @@ impl<'a> Scheme<'a> {
                 Scheme::Unsupported
             }
         } else {
-            Scheme::Relative(urlencoding::decode(uri).unwrap())
+            match urlencoding::decode(uri) {
+                Ok(path) => Scheme::Relative(path),
+                Err(_) => Scheme::Invalid,
+            }
         }
     }
 
@@ -55,12 +64,71 @@ impl<'a> Scheme<'a> {
         match Scheme::parse(uri) {
             // The path may be unused in the Scheme::Data case
             // Example: "uri" : "data:application/octet-stream;base64,wsVHPgA...."
-            Scheme::Data(_, base64) => base64::decode(base64).map_err(Error::Base64),
+            Scheme::Data(_, payload, is_base64) => decode_data_payload(payload, is_base64),
             Scheme::File(path) if base.is_some() => read_to_end(path),
             Scheme::Relative(path) if base.is_some() => read_to_end(base.unwrap().join(&*path)),
             Scheme::Unsupported => Err(Error::UnsupportedScheme),
+            Scheme::Invalid => Err(Error::UnsupportedScheme),
             _ => Err(Error::ExternalReferenceInSliceImport),
         }
+    }
+}
+
+fn decode_bounded_base64(payload: &str) -> Result<Vec<u8>> {
+    let max_encoded = ((MAX_IMPORT_RESOURCE_BYTES + 2) / 3) * 4;
+    if payload.len() as u64 > max_encoded {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "inline glTF resource exceeds the 512 MiB size limit",
+        )));
+    }
+    let decoded = base64::decode(payload).map_err(Error::Base64)?;
+    if decoded.len() as u64 > MAX_IMPORT_RESOURCE_BYTES {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "inline glTF resource exceeds the 512 MiB size limit",
+        )));
+    }
+    Ok(decoded)
+}
+
+fn decode_data_payload(payload: &str, is_base64: bool) -> Result<Vec<u8>> {
+    if is_base64 {
+        return decode_bounded_base64(payload);
+    }
+    if payload.len() as u64 > MAX_IMPORT_RESOURCE_BYTES {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "inline glTF resource exceeds the 512 MiB size limit",
+        )));
+    }
+    let mut decoded = Vec::with_capacity(payload.len());
+    let bytes = payload.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = *bytes.get(index + 1).ok_or_else(|| {
+                Error::Io(io::Error::new(io::ErrorKind::InvalidData, "truncated data URI escape"))
+            })?;
+            let low = *bytes.get(index + 2).ok_or_else(|| {
+                Error::Io(io::Error::new(io::ErrorKind::InvalidData, "truncated data URI escape"))
+            })?;
+            decoded.push((hex_value(high)? << 4) | hex_value(low)?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Ok(decoded)
+}
+
+fn hex_value(byte: u8) -> Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(Error::Io(io::Error::new(io::ErrorKind::InvalidData, "invalid data URI escape"))),
     }
 }
 
@@ -69,14 +137,27 @@ where
     P: AsRef<Path>,
 {
     use io::Read;
-    let file = fs::File::open(path.as_ref()).map_err(Error::Io)?;
-    // Allocate one extra byte so the buffer doesn't need to grow before the
-    // final `read` call at the end of the file.  Don't worry about `usize`
-    // overflow because reading will fail regardless in that case.
-    let length = file.metadata().map(|x| x.len() + 1).unwrap_or(0);
-    let mut reader = io::BufReader::new(file);
-    let mut data = Vec::with_capacity(length as usize);
-    reader.read_to_end(&mut data).map_err(Error::Io)?;
+    let mut file = crate::open_file_read_no_follow(path.as_ref()).map_err(Error::Io)?;
+    let metadata = file.metadata().map_err(Error::Io)?;
+    if !metadata.is_file() || metadata.len() > MAX_IMPORT_RESOURCE_BYTES {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "glTF resource is not a regular file or exceeds the 512 MiB size limit",
+        )));
+    }
+    let capacity = usize::try_from(metadata.len()).map_err(|_| {
+        Error::Io(io::Error::new(io::ErrorKind::InvalidData, "glTF resource is too large for this platform"))
+    })?;
+    let mut data = Vec::with_capacity(capacity);
+    file.take(MAX_IMPORT_RESOURCE_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(Error::Io)?;
+    if data.len() as u64 > MAX_IMPORT_RESOURCE_BYTES {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "glTF resource exceeded the 512 MiB size limit while reading",
+        )));
+    }
     Ok(data)
 }
 
@@ -121,8 +202,24 @@ pub fn import_buffers(
     mut blob: Option<Vec<u8>>,
 ) -> Result<Vec<buffer::Data>> {
     let mut buffers = Vec::new();
+    let mut total_bytes = 0u64;
     for buffer in document.buffers() {
+        if buffer.length() as u64 > MAX_IMPORT_RESOURCE_BYTES {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "glTF buffer exceeds the 512 MiB size limit",
+            )));
+        }
         let data = buffer::Data::from_source_and_blob(buffer.source(), base, &mut blob)?;
+        total_bytes = total_bytes
+            .checked_add(data.len() as u64)
+            .filter(|total| *total <= MAX_IMPORT_TOTAL_BYTES)
+            .ok_or_else(|| {
+                Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "glTF buffers exceed the 512 MiB total size limit",
+                ))
+            })?;
         if data.len() < buffer.length() {
             return Err(Error::BufferLength {
                 buffer: buffer.index(),
@@ -154,8 +251,8 @@ impl image::Data {
         let guess_format = |_encoded_image: &[u8]| None;
         let decoded_image = match source {
             image::Source::Uri { uri, mime_type } if base.is_some() => match Scheme::parse(uri) {
-                Scheme::Data(Some(annoying_case), base64) => {
-                    let encoded_image = base64::decode(base64).map_err(Error::Base64)?;
+                Scheme::Data(Some(annoying_case), payload, is_base64) => {
+                    let encoded_image = decode_data_payload(payload, is_base64)?;
                     let encoded_format = match annoying_case {
                         "image/png" => Png,
                         "image/jpeg" => Jpeg,
@@ -165,9 +262,10 @@ impl image::Data {
                         },
                     };
 
-                    image_crate::load_from_memory_with_format(&encoded_image, encoded_format)?
+                    decode_limited_image(&encoded_image, encoded_format)?
                 }
                 Scheme::Unsupported => return Err(Error::UnsupportedScheme),
+                Scheme::Invalid => return Err(Error::UnsupportedScheme),
                 _ => {
                     let encoded_image = Scheme::read(base, uri)?;
                     let encoded_format = match mime_type {
@@ -186,14 +284,21 @@ impl image::Data {
                             },
                         },
                     };
-                    image_crate::load_from_memory_with_format(&encoded_image, encoded_format)?
+                    decode_limited_image(&encoded_image, encoded_format)?
                 }
             },
             image::Source::View { view, mime_type } => {
-                let parent_buffer_data = &buffer_data[view.buffer().index()].0;
+                let Some(parent_buffer) = buffer_data.get(view.buffer().index()) else {
+                    return Err(Error::InvalidImageSource);
+                };
+                let parent_buffer_data = &parent_buffer.0;
                 let begin = view.offset();
-                let end = begin + view.length();
-                let encoded_image = &parent_buffer_data[begin..end];
+                let end = begin
+                    .checked_add(view.length())
+                    .ok_or(Error::InvalidImageSource)?;
+                let encoded_image = parent_buffer_data
+                    .get(begin..end)
+                    .ok_or(Error::InvalidImageSource)?;
                 let encoded_format = match mime_type {
                     "image/png" => Png,
                     "image/jpeg" => Jpeg,
@@ -202,13 +307,28 @@ impl image::Data {
                         None => return Err(Error::UnsupportedImageEncoding),
                     },
                 };
-                image_crate::load_from_memory_with_format(encoded_image, encoded_format)?
+                decode_limited_image(encoded_image, encoded_format)?
             }
-            _ => return Err(Error::ExternalReferenceInSliceImport),
+            image::Source::Invalid => return Err(Error::InvalidImageSource),
+            image::Source::Uri { .. } => return Err(Error::ExternalReferenceInSliceImport),
         };
 
         image::Data::new(decoded_image)
     }
+}
+
+fn decode_limited_image(
+    bytes: &[u8],
+    format: image_crate::ImageFormat,
+) -> Result<image_crate::DynamicImage> {
+    let mut reader = image_crate::ImageReader::new(io::Cursor::new(bytes));
+    reader.set_format(format);
+    let mut limits = image_crate::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(Error::Image)
 }
 
 /// Import image data referenced by a glTF document.
@@ -223,8 +343,19 @@ pub fn import_images(
     buffer_data: &[buffer::Data],
 ) -> Result<Vec<image::Data>> {
     let mut images = Vec::new();
+    let mut total_decoded_bytes = 0u64;
     for image in document.images() {
-        images.push(image::Data::from_source(image.source(), base, buffer_data)?);
+        let data = image::Data::from_source(image.source(), base, buffer_data)?;
+        total_decoded_bytes = total_decoded_bytes
+            .checked_add(data.pixels.len() as u64)
+            .filter(|total| *total <= MAX_IMPORT_TOTAL_BYTES)
+            .ok_or_else(|| {
+                Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decoded glTF images exceed the 512 MiB total size limit",
+                ))
+            })?;
+        images.push(data);
     }
     Ok(images)
 }
@@ -238,9 +369,7 @@ fn import_impl(Gltf { document, blob }: Gltf, base: Option<&Path>) -> Result<Imp
 
 fn import_path(path: &Path) -> Result<Import> {
     let base = path.parent().unwrap_or_else(|| Path::new("./"));
-    let file = fs::File::open(path).map_err(Error::Io)?;
-    let reader = io::BufReader::new(file);
-    import_impl(Gltf::from_reader(reader)?, Some(base))
+    import_impl(Gltf::open(path)?, Some(base))
 }
 
 /// Import glTF 2.0 from the file system.
@@ -279,6 +408,25 @@ where
 
 fn import_slice_impl(slice: &[u8]) -> Result<Import> {
     import_impl(Gltf::from_slice(slice)?, None)
+}
+
+#[cfg(test)]
+mod bounded_uri_tests {
+    use super::{decode_data_payload, Scheme};
+
+    #[test]
+    fn parses_data_uri_payload_and_mime_type() {
+        assert!(matches!(
+            Scheme::parse("data:image/png;base64,aGVsbG8="),
+            Scheme::Data(Some("image/png"), "aGVsbG8=", true)
+        ));
+        assert_eq!(decode_data_payload("hello%20world", false).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn rejects_invalid_percent_encoding_in_data_uri() {
+        assert!(decode_data_payload("bad%2", false).is_err());
+    }
 }
 
 /// Import glTF 2.0 from a slice.

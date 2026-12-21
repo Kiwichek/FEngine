@@ -16,6 +16,9 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
+const MAX_ENGINE_LOG_MESSAGE_BYTES: usize = 64 * 1024;
+const ENGINE_LOG_TRUNCATION_SUFFIX: &str = "… [truncated]";
+
 /// Log entry captured by the engine logger for the editor's Message Log panel.
 #[derive(Debug, Clone)]
 pub struct EngineLogEntry {
@@ -33,6 +36,33 @@ static GLOBAL_LOGS: OnceLock<LogStore> = OnceLock::new();
 
 struct EngineLogger;
 
+struct BoundedLogFormatter {
+    text: String,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl std::fmt::Write for BoundedLogFormatter {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if self.truncated {
+            return Ok(());
+        }
+        let remaining = self.max_bytes.saturating_sub(self.text.len());
+        if value.len() <= remaining {
+            self.text.push_str(value);
+            return Ok(());
+        }
+
+        let mut end = remaining;
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(&value[..end]);
+        self.truncated = true;
+        Ok(())
+    }
+}
+
 impl log::Log for EngineLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.level() <= log::Level::Info
@@ -42,7 +72,16 @@ impl log::Log for EngineLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let msg = format!("{}", record.args());
+        let mut formatter = BoundedLogFormatter {
+            text: String::with_capacity(MAX_ENGINE_LOG_MESSAGE_BYTES),
+            max_bytes: MAX_ENGINE_LOG_MESSAGE_BYTES - ENGINE_LOG_TRUNCATION_SUFFIX.len(),
+            truncated: false,
+        };
+        let _ = std::fmt::write(&mut formatter, format_args!("{}", record.args()));
+        if formatter.truncated {
+            formatter.text.push_str(ENGINE_LOG_TRUNCATION_SUFFIX);
+        }
+        let msg = formatter.text;
         eprintln!("[{}] {}: {}", record.level(), record.target(), msg);
         if let Some(store) = GLOBAL_LOGS.get() {
             if let Ok(mut guard) = store.entries.lock() {

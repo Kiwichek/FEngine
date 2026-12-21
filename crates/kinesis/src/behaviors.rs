@@ -7,6 +7,8 @@ use crate::rig::{
     glam_to_na_vec, na_point_to_glam, na_rot_to_glam, na_vec_to_glam, BoneId, HumanoidRig,
 };
 
+const MAX_HIT_REACTIONS: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BehaviorPreset {
     Normal,
@@ -76,7 +78,51 @@ impl Default for KinesisConfig {
     }
 }
 
+fn bounded_config(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+fn clamp_vec_length(value: Vec3, max_length: f32) -> Vec3 {
+    if !value.is_finite() || !max_length.is_finite() || max_length <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let scale = value.abs().max_element();
+    if scale <= max_length {
+        let length = value.length();
+        if length.is_finite() && length > max_length {
+            value * (max_length / length)
+        } else {
+            value
+        }
+    } else {
+        let scaled = value / scale;
+        let length = scaled.length();
+        if length.is_finite() && length > 0.0 {
+            scaled * (max_length / length)
+        } else {
+            Vec3::ZERO
+        }
+    }
+}
+
 impl KinesisConfig {
+    fn sanitize(&mut self) {
+        let defaults = Self::default();
+        self.muscle_strength = bounded_config(self.muscle_strength, defaults.muscle_strength, 0.0, 2.5);
+        self.balance_strength = bounded_config(self.balance_strength, defaults.balance_strength, 0.0, 2.0);
+        self.natural_frequency = bounded_config(self.natural_frequency, defaults.natural_frequency, 0.0, 40.0);
+        self.damping_ratio = bounded_config(self.damping_ratio, defaults.damping_ratio, 0.0, 3.0);
+        self.step_threshold = bounded_config(self.step_threshold, defaults.step_threshold, 0.0, 2.0);
+        self.grab_radius = bounded_config(self.grab_radius, defaults.grab_radius, 0.0, 5.0);
+        self.grab_max_hold_secs = bounded_config(self.grab_max_hold_secs, defaults.grab_max_hold_secs, 0.0, 60.0);
+        self.get_up_delay = bounded_config(self.get_up_delay, defaults.get_up_delay, 0.0, 120.0);
+        self.drunk_sway_intensity = bounded_config(self.drunk_sway_intensity, defaults.drunk_sway_intensity, 0.0, 3.0);
+    }
+
     pub fn apply_preset(&mut self, preset: BehaviorPreset) {
         self.preset = preset;
         match preset {
@@ -188,7 +234,9 @@ impl SupportContact {
     fn can_plant_foot(
         self, foot: &RigidBody, sole: &Collider, bodies: &RigidBodySet, colliders: &ColliderSet,
     ) -> bool {
-        let surface = &colliders[self.collider];
+        let Some(surface) = colliders.get(self.collider) else {
+            return false;
+        };
         let ground_velocity = surface.parent().and_then(|h| bodies.get(h))
             .map_or(Vector::zeros(), |body| body.velocity_at_point(&self.point));
         let relative = na_vec_to_glam(foot.velocity_at_point(&self.point) - ground_velocity);
@@ -222,6 +270,32 @@ struct EnvironmentSense {
     pelvis_ground_dist: f32,
     standing_clearance: bool,
     predicted_impact: Option<Vec3>,
+}
+
+fn empty_environment_sense(
+    com: Vec3,
+    com_vel: Vec3,
+    pelvis_pos: Vec3,
+    pelvis_rot: Quat,
+) -> EnvironmentSense {
+    EnvironmentSense {
+        com,
+        com_vel,
+        capture_point: com,
+        support_center: pelvis_pos,
+        support_velocity: Vec3::ZERO,
+        left_grounded: false,
+        right_grounded: false,
+        foot_contacts: [None; 2],
+        palm_contacts: [None; 2],
+        forearm_contact: None,
+        pelvis_pos,
+        pelvis_rot,
+        pelvis_up_dot: (pelvis_rot * Vec3::Y).y,
+        pelvis_ground_dist: 25.0,
+        standing_clearance: false,
+        predicted_impact: None,
+    }
 }
 
 /// Complete Kinesis active ragdoll controller for one character.
@@ -258,6 +332,10 @@ pub struct KinesisCharacter {
 }
 
 impl KinesisCharacter {
+    fn safe_rig_mass(&self) -> f32 {
+        bounded_config(self.rig.total_mass, 80.8, 1.0, 10_000.0)
+    }
+
     pub fn spawn(
         feet_origin: Vec3,
         facing_yaw: f32,
@@ -266,6 +344,13 @@ impl KinesisCharacter {
         colliders: &mut ColliderSet,
         joints: &mut ImpulseJointSet,
     ) -> Self {
+        let mut config = config;
+        config.sanitize();
+        let facing_yaw = if facing_yaw.is_finite() {
+            facing_yaw.rem_euclid(std::f32::consts::TAU)
+        } else {
+            0.0
+        };
         let rig = crate::rig::spawn_humanoid_rig(feet_origin, facing_yaw, bodies, colliders, joints);
         let initial_state = if config.preset == BehaviorPreset::Limp || config.muscle_strength <= 0.05 {
             BehaviorState::Limp
@@ -313,10 +398,17 @@ impl KinesisCharacter {
         hit_world_point: Vec3,
         bodies: &mut RigidBodySet,
     ) {
+        if !impulse.is_finite() {
+            return;
+        }
+        let impulse = clamp_vec_length(impulse, 250.0);
+        if bodies.get(self.rig.body(bone)).is_none() {
+            return;
+        }
         self.react_to_impulse(bone, impulse, hit_world_point, bodies);
         // A localized impact can buckle the stance before a recovery step lands.
         let threshold = if bone.is_leg() { 0.44 } else if bone.is_arm() { 0.88 } else { 0.64 };
-        let severity = impulse.length() / (self.rig.total_mass * threshold);
+        let severity = impulse.length() / (self.safe_rig_mass() * threshold);
         if severity >= 1.0 {
             self.knockdown_time = self.knockdown_time.max((0.8 * severity).min(1.8));
         }
@@ -329,11 +421,19 @@ impl KinesisCharacter {
         hit_world_point: Vec3,
         bodies: &mut RigidBodySet,
     ) {
+        if !impulse.is_finite() {
+            return;
+        }
         let handle = self.rig.body(bone);
         let mut local_offset = Vec3::ZERO;
         if let Some(rb) = bodies.get_mut(handle) {
             let pos = na_vec_to_glam(rb.position().translation.vector);
-            local_offset = hit_world_point - pos;
+            local_offset = if hit_world_point.is_finite() {
+                clamp_vec_length(hit_world_point - pos, 5.0)
+            } else {
+                Vec3::ZERO
+            };
+            let hit_world_point = pos + local_offset;
             rb.apply_impulse_at_point(
                 glam_to_na_vec(impulse),
                 point![hit_world_point.x, hit_world_point.y, hit_world_point.z],
@@ -343,6 +443,9 @@ impl KinesisCharacter {
 
         let mag = impulse.length();
         let intensity = (mag / 18.0).clamp(0.25, 1.5);
+        if self.hit_reactions.len() >= MAX_HIT_REACTIONS {
+            self.hit_reactions.remove(0);
+        }
         self.hit_reactions.push(HitReactionEvent {
             bone,
             world_dir: impulse.normalize_or_zero(),
@@ -360,10 +463,15 @@ impl KinesisCharacter {
 
     /// Shoves the character horizontally in the chest/pelvis (tests stagger & recovery stepping).
     pub fn apply_shove(&mut self, dir: Vec3, strength: f32, bodies: &mut RigidBodySet) {
-        if strength.abs() > self.rig.total_mass * 1.6 {
+        if !dir.is_finite() || !strength.is_finite() {
+            return;
+        }
+        let dir = clamp_vec_length(dir, 1.0);
+        let strength = strength.clamp(-250.0, 250.0);
+        if strength.abs() > self.safe_rig_mass() * 1.6 {
             self.knockdown_time = self.knockdown_time.max(1.0);
         }
-        let d = Vec3::new(dir.x, 0.12, dir.z).normalize_or_zero();
+        let d = clamp_vec_length(Vec3::new(dir.x, 0.12, dir.z), 1.0);
         for (bone, weight) in [(BoneId::Chest, 0.55), (BoneId::Pelvis, 0.45)] {
             if let Some(rb) = bodies.get(self.rig.body(bone)) {
                 let p = na_vec_to_glam(rb.position().translation.vector);
@@ -374,7 +482,11 @@ impl KinesisCharacter {
 
     /// Simulates a GTA IV car impact: leg sweep + upward hood-toss impulse + brief stun.
     pub fn trigger_car_hit(&mut self, car_dir: Vec3, speed: f32, bodies: &mut RigidBodySet) {
-        let fwd = Vec3::new(car_dir.x, 0.0, car_dir.z).normalize_or_zero();
+        if !car_dir.is_finite() || !speed.is_finite() || speed <= 0.0 {
+            return;
+        }
+        let speed = speed.min(100.0);
+        let fwd = clamp_vec_length(Vec3::new(car_dir.x, 0.0, car_dir.z), 1.0);
         let leg_imp = (fwd * 1.1 + Vec3::Y * 0.55) * (speed * 9.0);
         let pelvis_imp = (fwd * 0.8 + Vec3::Y * 0.75) * (speed * 14.0);
 
@@ -395,10 +507,14 @@ impl KinesisCharacter {
 
     pub fn release_grabs(&mut self, joints: &mut ImpulseJointSet) {
         if let Some(g) = self.left_grab.take() {
-            joints.remove(g.joint_handle, true);
+            if joints.get(g.joint_handle).is_some() {
+                joints.remove(g.joint_handle, true);
+            }
         }
         if let Some(g) = self.right_grab.take() {
-            joints.remove(g.joint_handle, true);
+            if joints.get(g.joint_handle).is_some() {
+                joints.remove(g.joint_handle, true);
+            }
         }
         self.grab_cooldown = 0.6;
         self.released_rail = None;
@@ -471,10 +587,41 @@ impl KinesisCharacter {
         joints: &mut ImpulseJointSet,
         query_pipeline: &QueryPipeline,
     ) {
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        self.time += dt;
+        // Larger physics steps make the impulse-based balance and recovery controllers
+        // unstable and desynchronize controller impulses from Rapier's integration step.
+        if dt > 0.1 {
+            return;
+        }
+        self.config.sanitize();
+        let rig_is_present = self.rig.bodies.iter().all(|handle| bodies.get(*handle).is_some())
+            && self.rig.colliders.iter().all(|handle| {
+                colliders.get(*handle).is_some_and(|collider| {
+                    collider.parent().is_some_and(|parent| bodies.get(parent).is_some())
+                })
+            })
+            && self.rig.joints.iter().all(|joint| joints.get(joint.handle).is_some());
+        if !rig_is_present {
+            self.release_grabs(joints);
+            self.state = BehaviorState::Limp;
+            self.debug = KinesisDebugInfo {
+                state: Some(BehaviorState::Limp),
+                ..KinesisDebugInfo::default()
+            };
+            return;
+        }
+        self.time = if self.time.is_finite() {
+            self.time.rem_euclid(10_000.0) + dt
+        } else {
+            dt
+        };
+        self.facing_yaw = if self.facing_yaw.is_finite() {
+            self.facing_yaw.rem_euclid(std::f32::consts::TAU)
+        } else {
+            0.0
+        };
         self.grab_cooldown = (self.grab_cooldown - dt).max(0.0);
 
         // Decay hit reactions & local bone injury timers
@@ -674,8 +821,11 @@ impl KinesisCharacter {
         let pelvis_up_dot = (pelvis_rot * Vec3::Y).y;
 
         let exclude_self = |h: ColliderHandle, _c: &Collider| !self.rig.contains_collider(h);
+        let Some(pelvis_collider) = colliders.get(self.rig.collider(BoneId::Pelvis)) else {
+            return empty_environment_sense(com, com_vel, pelvis_pos, pelvis_rot);
+        };
         let filter = QueryFilter::new()
-            .groups(colliders[self.rig.collider(BoneId::Pelvis)].collision_groups())
+            .groups(pelvis_collider.collision_groups())
             .exclude_sensors()
             .predicate(&exclude_self);
 
@@ -688,12 +838,15 @@ impl KinesisCharacter {
                         max_time_of_impact: 0.025,
                         ..Default::default()
                     }, filter,
-                ).filter(|(_, hit)| hit.normal1.y > 0.5)
-                    .map(|(collider, hit)| SupportContact {
-                        collider,
-                        point: hit.witness1,
-                        normal: na_vec_to_glam(*hit.normal1),
-                    })
+                ).and_then(|(collider, hit)| {
+                    (hit.normal1.y > 0.5 && colliders.get(collider).is_some()).then_some(
+                        SupportContact {
+                            collider,
+                            point: hit.witness1,
+                            normal: na_vec_to_glam(*hit.normal1),
+                        },
+                    )
+                })
             })
         };
         let foot_position = |bone| bodies.get(self.rig.body(bone))
@@ -724,7 +877,11 @@ impl KinesisCharacter {
 
         let mut support_velocity = Vec3::ZERO;
         for contact in foot_contacts.iter().flatten() {
-            if let Some(surface) = colliders[contact.collider].parent().and_then(|h| bodies.get(h)) {
+            if let Some(surface) = colliders
+                .get(contact.collider)
+                .and_then(Collider::parent)
+                .and_then(|h| bodies.get(h))
+            {
                 support_velocity += na_vec_to_glam(surface.velocity_at_point(&contact.point));
             }
         }
@@ -1041,7 +1198,7 @@ impl KinesisCharacter {
             );
             let vel_xz = Vec3::new(sense.com_vel.x, 0.0, sense.com_vel.z);
             let stagger_damp = if self.state == BehaviorState::Staggering { 0.35 } else { 1.0 };
-            let max_f = self.rig.total_mass * 9.81 * 0.45 * ground_auth;
+            let max_f = self.safe_rig_mass() * 9.81 * 0.45 * ground_auth;
             let mut pelvis_horiz = (pelvis_err_xz * 420.0 - vel_xz * 80.0) * ground_auth * stagger_damp;
             let mut chest_horiz = (chest_err_xz * 420.0 - vel_xz * 65.0) * ground_auth * stagger_damp;
             if let Some(exit) = rail_exit {
@@ -1060,7 +1217,7 @@ impl KinesisCharacter {
             let target_pelvis_y = sense.support_center.y + 0.875 - 0.24 * crouch
                 - 0.035 * self.stance_settle;
             let y_err = target_pelvis_y - sense.pelvis_pos.y;
-            let gravity_ff = self.rig.total_mass * 9.81 * 0.62;
+            let gravity_ff = self.safe_rig_mass() * 9.81 * 0.62;
             let velocity_y = sense.com_vel.y - sense.support_velocity.y;
             let step_scale = if self.step.stepping { 0.85 } else { 1.0 };
             let leg_ext_y = if y_err > -0.06 && sense.pelvis_up_dot > 0.35 {
@@ -1307,7 +1464,7 @@ impl KinesisCharacter {
                     }
                     let injury = self.bone_injury_timer[hand_bone as usize]
                         .max(self.bone_injury_timer[lower_bone as usize]).clamp(0.0, 1.0);
-                    let capacity = self.rig.total_mass * 9.81 * self.config.muscle_strength.max(0.2)
+                    let capacity = self.safe_rig_mass() * 9.81 * self.config.muscle_strength.max(0.2)
                         * (1.0 - 0.6 * injury);
                     let impulse = joint.impulses.fixed_rows::<3>(0).norm();
                     let load = impulse / (grip.previous_dt * capacity);
@@ -1324,7 +1481,9 @@ impl KinesisCharacter {
                         && grip.strain < 0.15 && grip.held_secs < self.config.grab_max_hold_secs
                         && pt.distance(hand_pos) < 0.24 => pt,
                     _ => {
-                        joints.remove(grip.joint_handle, true);
+                        if joints.get(grip.joint_handle).is_some() {
+                            joints.remove(grip.joint_handle, true);
+                        }
                         released = Some(grip.collider);
                         *grab_slot = None;
                         return;
@@ -1340,8 +1499,8 @@ impl KinesisCharacter {
                     bodies, colliders, &Isometry::translation(search.x, search.y, search.z),
                     &Ball::new(self.config.grab_radius), filter.groups(palm.collision_groups()),
                     |handle| {
-                        let collider = &colliders[handle];
-                        if let Some(body) = collider.parent() {
+                        let Some(collider) = colliders.get(handle) else { return true; };
+                        if let Some(body) = collider.parent().filter(|body| bodies.get(*body).is_some()) {
                             let proj = collider.shape().project_point(
                                 collider.position(), &point![search.x, search.y, search.z], false,
                             );
@@ -1360,7 +1519,7 @@ impl KinesisCharacter {
                     },
                 );
                 let Some((handle, support_handle, pt, _)) = best else { return; };
-                let support = &bodies[support_handle];
+                let Some(support) = bodies.get(support_handle) else { return; };
                 let surface_point = point![pt.x, pt.y, pt.z];
                 let palm_point = palm.shape().project_point(palm.position(), &surface_point, true).point;
                 let relative_speed = (hand.velocity_at_point(&palm_point)
@@ -1476,8 +1635,11 @@ impl KinesisCharacter {
             .filter(|(_, contact)| contact.is_some()).map(|(strength, _)| strength).sum();
         let chest_vy = bodies[self.rig.body(BoneId::Chest)].linvel().y;
         let exclude_self = |h: ColliderHandle, _: &Collider| !self.rig.contains_collider(h);
+        let Some(pelvis_collider) = colliders.get(self.rig.collider(BoneId::Pelvis)) else {
+            return;
+        };
         let filter = QueryFilter::new()
-            .groups(colliders[self.rig.collider(BoneId::Pelvis)].collision_groups())
+            .groups(pelvis_collider.collision_groups())
             .exclude_sensors()
             .predicate(&exclude_self);
         for (index, (upper, forearm, hand, side)) in [
@@ -1488,9 +1650,17 @@ impl KinesisCharacter {
             let shoulder = chest_pos + chest_rot * Vec3::new(side * 0.18, 0.07, 0.0);
             let palm = &bodies[self.rig.body(hand)];
             let palm_pos = na_vec_to_glam(*palm.translation());
-            let clearance = self.rig.specs[hand as usize].half_extents.y;
+            let clearance = bounded_config(
+                self.rig.specs[hand as usize].half_extents.y,
+                0.035,
+                0.005,
+                0.25,
+            );
             let (target, normal, surface_velocity, load) = if let Some(contact) = sense.palm_contacts[index] {
-                let surface = &colliders[contact.collider];
+                let Some(surface) = colliders.get(contact.collider) else {
+                    self.palm_anchors[index] = None;
+                    continue;
+                };
                 let anchor = self.palm_anchors[index]
                     .filter(|anchor| anchor.collider == contact.collider)
                     .unwrap_or_else(|| PalmAnchor {
@@ -1996,7 +2166,7 @@ impl KinesisCharacter {
                 let speed_damping = 320.0 + 800.0 * top;
                 let foot_grounded = sense.left_grounded || sense.right_grounded;
                 let lift_force = if lead_grounded || (trail_step > 0.5 && foot_grounded) {
-                    ((self.rig.total_mass * 9.81 * 0.68 + y_err * 1900.0 - rise_speed * speed_damping)
+                    ((self.safe_rig_mass() * 9.81 * 0.68 + y_err * 1900.0 - rise_speed * speed_damping)
                         * smoothstep(self.get_up_phase_time / 0.44)).clamp(0.0, 920.0)
                 } else {
                     0.0

@@ -83,6 +83,168 @@ impl TestWorld {
 }
 
 #[test]
+fn invalid_public_inputs_are_ignored_or_sanitized_without_nan_state() {
+    let mut world = TestWorld::new();
+    let mut config = KinesisConfig::default();
+    config.muscle_strength = f32::NAN;
+    config.balance_strength = f32::INFINITY;
+    config.natural_frequency = f32::MAX;
+    config.damping_ratio = f32::NEG_INFINITY;
+    config.step_threshold = f32::NAN;
+    config.grab_radius = f32::INFINITY;
+    config.grab_max_hold_secs = f32::NAN;
+    config.get_up_delay = f32::NEG_INFINITY;
+    config.drunk_sway_intensity = f32::MAX;
+
+    let mut character = KinesisCharacter::spawn(
+        Vec3::new(f32::NAN, 0.0, f32::INFINITY),
+        f32::NAN,
+        config,
+        &mut world.bodies,
+        &mut world.colliders,
+        &mut world.impulse_joints,
+    );
+    assert!(character.rig.bone_transforms(&world.bodies).iter().all(|bone| {
+        bone.position.is_finite() && bone.rotation.is_finite()
+    }));
+
+    character.apply_hit_impulse(
+        BoneId::Chest,
+        Vec3::splat(f32::INFINITY),
+        Vec3::splat(f32::NAN),
+        &mut world.bodies,
+    );
+    character.apply_shove(Vec3::splat(f32::NAN), f32::INFINITY, &mut world.bodies);
+    character.trigger_car_hit(Vec3::splat(f32::MAX), f32::MAX, &mut world.bodies);
+    character.facing_yaw = f32::NAN;
+    character.step(
+        f32::NAN,
+        &mut world.bodies,
+        &world.colliders,
+        &mut world.impulse_joints,
+        &world.query_pipeline,
+    );
+    assert!(character.time == 0.0);
+
+    for _ in 0..60 {
+        world.step_character(&mut character, 1);
+    }
+    assert!(character.config.muscle_strength.is_finite());
+    assert!(character.config.balance_strength.is_finite());
+    assert!(character.config.natural_frequency <= 40.0);
+    assert!(character.config.damping_ratio.is_finite());
+    assert!(character.config.drunk_sway_intensity <= 3.0);
+    assert!(character.facing_yaw.is_finite() && character.time.is_finite());
+    assert!(character.rig.bone_transforms(&world.bodies).iter().all(|bone| {
+        bone.position.is_finite() && bone.rotation.is_finite()
+    }));
+}
+
+#[test]
+fn stale_rig_handles_and_invalid_timesteps_do_not_panic_or_advance_state() {
+    let mut world = TestWorld::new();
+    let mut character = KinesisCharacter::spawn(
+        Vec3::ZERO,
+        0.0,
+        KinesisConfig::default(),
+        &mut world.bodies,
+        &mut world.colliders,
+        &mut world.impulse_joints,
+    );
+    let original_time = character.time;
+    for dt in [0.0, -0.01, f32::NAN, f32::INFINITY, 0.2] {
+        character.step(
+            dt,
+            &mut world.bodies,
+            &world.colliders,
+            &mut world.impulse_joints,
+            &world.query_pipeline,
+        );
+        assert_eq!(character.time, original_time, "dt={dt}");
+    }
+
+    let removed = character.rig.body(BoneId::Head);
+    world.bodies.remove(
+        removed,
+        &mut world.island_manager,
+        &mut world.colliders,
+        &mut world.impulse_joints,
+        &mut world.multibody_joints,
+        true,
+    );
+    character.step(
+        1.0 / 60.0,
+        &mut world.bodies,
+        &world.colliders,
+        &mut world.impulse_joints,
+        &world.query_pipeline,
+    );
+    assert_eq!(character.state, BehaviorState::Limp);
+
+    // Despawn is safe after the world has already removed one of the rig's bodies.
+    character.rig.despawn(
+        &mut world.bodies,
+        &mut world.island_manager,
+        &mut world.colliders,
+        &mut world.impulse_joints,
+        &mut world.multibody_joints,
+    );
+}
+
+#[test]
+fn pd_and_ik_helpers_reject_invalid_values_without_non_finite_results() {
+    let mut world = TestWorld::new();
+    let character = KinesisCharacter::spawn(
+        Vec3::ZERO,
+        0.0,
+        KinesisConfig::default(),
+        &mut world.bodies,
+        &mut world.colliders,
+        &mut world.impulse_joints,
+    );
+    let parent = character.rig.body(BoneId::Pelvis);
+    let child = character.rig.body(BoneId::Spine);
+    let before = *world.bodies[child].angvel();
+    kinesis::pd::apply_joint_pd_servo(
+        parent,
+        child,
+        &character.rig.specs[BoneId::Spine as usize],
+        glam::Quat::from_xyzw(f32::NAN, 0.0, 0.0, 0.0),
+        f32::INFINITY,
+        1.0,
+        100.0,
+        1.0 / 60.0,
+        &mut world.bodies,
+    );
+    assert_eq!(*world.bodies[child].angvel(), before);
+
+    let (upper, lower) = kinesis::pd::solve_two_bone_arm_ik(
+        Vec3::ZERO,
+        Vec3::splat(f32::MAX),
+        0.27,
+        0.33,
+        Vec3::NEG_X,
+        Vec3::Y,
+    );
+    assert!(upper.is_finite() && upper.is_normalized());
+    assert!(lower.is_finite() && lower.is_normalized());
+    let (upper, lower) = kinesis::pd::solve_two_bone_arm_ik(
+        Vec3::ZERO,
+        Vec3::Y,
+        f32::NAN,
+        0.33,
+        Vec3::NEG_X,
+        Vec3::Y,
+    );
+    assert_eq!(upper, glam::Quat::IDENTITY);
+    assert_eq!(lower, glam::Quat::IDENTITY);
+
+    let converted = kinesis::rig::glam_to_na_rot(glam::Quat::from_xyzw(0.0, 0.0, 0.0, 0.0));
+    let converted = kinesis::rig::na_rot_to_glam(converted);
+    assert_eq!(converted, glam::Quat::IDENTITY);
+}
+
+#[test]
 fn test_standing_balance_stability() {
     let mut world = TestWorld::new();
     let mut ch = KinesisCharacter::spawn(

@@ -1409,6 +1409,8 @@ dependencies = [
  "fengine-script",
  "fengine-ui",
  "fengine-vfs",
+ "gltf",
+ "libc",
  "log",
  "rfd",
  "serde",
@@ -1428,6 +1430,7 @@ dependencies = [
 name = "fengine-player"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "egui",
  "env_logger",
  "fengine-core",
@@ -1436,8 +1439,13 @@ dependencies = [
  "fengine-scene",
  "fengine-script",
  "fengine-vfs",
+ "gltf",
+ "image",
+ "libc",
  "log",
  "ndk 0.9.0",
+ "serde_json",
+ "urlencoding",
  "winit",
 ]
 
@@ -1463,15 +1471,19 @@ dependencies = [
 name = "fengine-scene"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "fengine-math",
  "gltf",
+ "image",
  "kinesis",
+ "libc",
  "log",
  "rapier3d",
  "serde",
  "serde_json",
  "slotmap",
  "thiserror 2.0.21",
+ "urlencoding",
 ]
 
 [[package]]
@@ -1480,6 +1492,7 @@ version = "0.1.0"
 dependencies = [
  "fengine-math",
  "fengine-scene",
+ "libc",
  "log",
  "mlua",
  "thiserror 2.0.21",
@@ -1500,6 +1513,7 @@ name = "fengine-vfs"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "libc",
  "log",
  "memmap2",
  "ndk 0.9.0",
@@ -1741,6 +1755,7 @@ dependencies = [
  "gltf-json",
  "image",
  "lazy_static",
+ "libc",
  "serde_json",
  "urlencoding",
 ]

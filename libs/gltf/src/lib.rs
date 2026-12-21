@@ -185,6 +185,7 @@ pub use self::skin::Skin;
 pub use self::texture::Texture;
 
 use std::path::Path;
+use std::io::Read;
 use std::{fs, io, ops, result};
 
 pub(crate) trait Normalize<T> {
@@ -245,6 +246,11 @@ pub enum Error {
     #[cfg_attr(docsrs, doc(cfg(feature = "import")))]
     UnsupportedImageEncoding,
 
+    /// An image does not specify a usable URI or buffer view.
+    #[cfg(feature = "import")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "import")))]
+    InvalidImageSource,
+
     /// Unsupported image format.
     #[cfg(feature = "import")]
     #[cfg_attr(docsrs, doc(cfg(feature = "import")))]
@@ -273,16 +279,32 @@ pub struct Gltf {
 #[derive(Clone, Debug)]
 pub struct Document(json::Root);
 
+const MAX_GLTF_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
 impl Gltf {
     /// Convenience function that loads glTF from the file system.
     pub fn open<P>(path: P) -> Result<Self>
     where
         P: AsRef<Path>,
     {
-        let file = fs::File::open(path)?;
-        let reader = io::BufReader::new(file);
-        let gltf = Self::from_reader(reader)?;
-        Ok(gltf)
+        let path = path.as_ref();
+        let mut file = open_file_read_no_follow(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_GLTF_INPUT_BYTES {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "glTF file is not a regular file or exceeds the 64 MiB limit",
+            )));
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_GLTF_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_GLTF_INPUT_BYTES {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "glTF file exceeded the 64 MiB limit while reading",
+            )));
+        }
+        Self::from_slice(&bytes)
     }
 
     /// Loads glTF from a reader without performing validation checks.
@@ -290,6 +312,15 @@ impl Gltf {
     where
         R: io::Read + io::Seek,
     {
+        let initial_position = reader.seek(io::SeekFrom::Current(0))?;
+        let end_position = reader.seek(io::SeekFrom::End(0))?;
+        if end_position.saturating_sub(initial_position) > MAX_GLTF_INPUT_BYTES {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "glTF input exceeds the 64 MiB reader limit",
+            )));
+        }
+        reader.seek(io::SeekFrom::Start(initial_position))?;
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic)?;
         reader.seek(io::SeekFrom::Current(-4))?;
@@ -320,6 +351,12 @@ impl Gltf {
     /// Loads glTF from a slice of bytes without performing validation
     /// checks.
     pub fn from_slice_without_validation(slice: &[u8]) -> Result<Self> {
+        if slice.len() as u64 > MAX_GLTF_INPUT_BYTES {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "glTF input exceeds the 64 MiB slice limit",
+            )));
+        }
         let (json, blob): (json::Root, Option<Vec<u8>>);
         if slice.starts_with(b"glTF") {
             let mut glb = binary::Glb::from_slice(slice)?;
@@ -339,6 +376,31 @@ impl Gltf {
         gltf.document.validate()?;
         Ok(gltf)
     }
+}
+
+pub(crate) fn open_file_read_no_follow(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "glTF input is not a regular, non-symlink file",
+        ));
+    }
+    Ok(file)
 }
 
 impl ops::Deref for Gltf {
@@ -605,6 +667,8 @@ impl std::fmt::Display for Error {
             }
             #[cfg(feature = "import")]
             Error::UnsupportedImageEncoding => write!(f, "unsupported image encoding"),
+            #[cfg(feature = "import")]
+            Error::InvalidImageSource => write!(f, "image has no usable URI or buffer view"),
             #[cfg(feature = "import")]
             Error::UnsupportedImageFormat(image) => {
                 write!(f, "unsupported image format: {:?}", image.color())

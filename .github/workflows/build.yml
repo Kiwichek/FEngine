@@ -13,10 +13,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust (MSVC host, default on windows-latest)
         run: rustup update stable
-      - name: Unit tests (editor)
-        run: cargo test -p fengine-editor --offline
+      - name: Workspace unit and integration tests
+        run: cargo test --workspace --locked --offline
       - name: Build player binary (debug, offline vendored deps)
-        run: cargo build -p fengine-player --bin fengine-player --offline
+        run: cargo build -p fengine-player --bin fengine-player --locked --offline
 
   android-check:
     name: Android — type-check both ABIs
@@ -33,7 +33,7 @@ jobs:
           rustup update stable
           rustup target add aarch64-linux-android x86_64-linux-android
       - name: Check aarch64-linux-android
-        run: cargo check -p fengine-player --target aarch64-linux-android --offline
+        run: cargo check -p fengine-player --target aarch64-linux-android --locked --offline
         env:
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
           CC_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
@@ -41,7 +41,7 @@ jobs:
           AR_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
           RANLIB_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib
       - name: Check x86_64-linux-android
-        run: cargo check -p fengine-player --target x86_64-linux-android --offline
+        run: cargo check -p fengine-player --target x86_64-linux-android --locked --offline
         env:
           CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang
           CC_x86_64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang
