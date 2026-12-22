@@ -198,48 +198,68 @@ impl HumanoidRig {
 
     /// Computes full-body Center of Mass and COM Linear Velocity across all 16 limbs.
     pub fn compute_com(&self, bodies: &RigidBodySet) -> (Vec3, Vec3) {
-        let mut weighted_pos = [0.0f64; 3];
-        let mut weighted_vel = [0.0f64; 3];
-        let mut mass_sum = 0.0f64;
+        let mut weighted_pos = Vec3::ZERO;
+        let mut weighted_vel = Vec3::ZERO;
+        let mut mass_sum = 0.0f32;
+        let mut robust_pos = [0.0f64; 3];
+        let mut robust_vel = [0.0f64; 3];
+        let mut robust_mass = 0.0f64;
 
         for &bone in &BoneId::ALL {
             if let Some(rb) = bodies.get(self.body(bone)) {
-                let m = f64::from(rb.mass().max(0.01));
+                let raw_mass = rb.mass();
                 let raw_pos = rb.position().translation.vector;
                 let raw_vel = rb.linvel();
-                if !raw_pos.x.is_finite() || !raw_pos.y.is_finite() || !raw_pos.z.is_finite()
+                if !raw_mass.is_finite() || raw_mass < 0.0
+                    || !raw_pos.x.is_finite() || !raw_pos.y.is_finite() || !raw_pos.z.is_finite()
                     || !raw_vel.x.is_finite() || !raw_vel.y.is_finite() || !raw_vel.z.is_finite()
                 {
                     continue;
                 }
+                let m = raw_mass.max(0.01);
                 let p = na_vec_to_glam(rb.position().translation.vector);
                 let v = na_vec_to_glam(*rb.linvel());
-                if !m.is_finite() || !p.is_finite() || !v.is_finite() {
-                    continue;
-                }
-                for axis in 0..3 {
-                    weighted_pos[axis] += f64::from(p[axis]) * m;
-                    weighted_vel[axis] += f64::from(v[axis]) * m;
-                }
+                weighted_pos += p * m;
+                weighted_vel += v * m;
                 mass_sum += m;
+
+                let robust_m = f64::from(m);
+                robust_mass += robust_m;
+                for axis in 0..3 {
+                    robust_pos[axis] += f64::from(p[axis]) * robust_m;
+                    robust_vel[axis] += f64::from(v[axis]) * robust_m;
+                }
             }
         }
 
-        if mass_sum.is_finite() && mass_sum > 0.0 {
-            let position = Vec3::new(
-                (weighted_pos[0] / mass_sum) as f32,
-                (weighted_pos[1] / mass_sum) as f32,
-                (weighted_pos[2] / mass_sum) as f32,
-            );
-            let velocity = Vec3::new(
-                (weighted_vel[0] / mass_sum) as f32,
-                (weighted_vel[1] / mass_sum) as f32,
-                (weighted_vel[2] / mass_sum) as f32,
-            );
-            (position, velocity)
-        } else {
-            (Vec3::ZERO, Vec3::ZERO)
+        if mass_sum.is_finite() && mass_sum > 0.0
+            && weighted_pos.is_finite() && weighted_vel.is_finite()
+        {
+            return (weighted_pos / mass_sum, weighted_vel / mass_sum);
         }
+
+        if !robust_mass.is_finite() || robust_mass <= 0.0 {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let bounded_component = |value: f64| {
+            if value.is_finite() {
+                value.clamp(-1.0e6, 1.0e6) as f32
+            } else {
+                0.0
+            }
+        };
+        (
+            Vec3::new(
+                bounded_component(robust_pos[0] / robust_mass),
+                bounded_component(robust_pos[1] / robust_mass),
+                bounded_component(robust_pos[2] / robust_mass),
+            ),
+            Vec3::new(
+                bounded_component(robust_vel[0] / robust_mass),
+                bounded_component(robust_vel[1] / robust_mass),
+                bounded_component(robust_vel[2] / robust_mass),
+            ),
+        )
     }
 
     /// Exports world transforms for all 16 bones (for rendering or skinning).
@@ -350,6 +370,10 @@ fn bounded_world_position(pos: Vec3) -> Vec3 {
 fn normalize_quat_or_identity(q: Quat) -> Quat {
     if !q.is_finite() {
         return Quat::IDENTITY;
+    }
+    let length_squared = q.length_squared();
+    if length_squared.is_finite() && length_squared > f32::MIN_POSITIVE {
+        return q.normalize();
     }
     let scale = q
         .to_array()

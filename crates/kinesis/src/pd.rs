@@ -15,6 +15,10 @@ fn finite_quat_or_identity(q: Quat) -> Quat {
     if !q.is_finite() {
         return Quat::IDENTITY;
     }
+    let length_squared = q.length_squared();
+    if length_squared.is_finite() && length_squared > f32::MIN_POSITIVE {
+        return q.normalize();
+    }
     let scale = q.to_array().into_iter().map(f32::abs).fold(0.0f32, f32::max);
     if scale <= f32::MIN_POSITIVE {
         return Quat::IDENTITY;
@@ -167,17 +171,16 @@ pub fn apply_world_upright_torque(
     dt: f32,
     bodies: &mut RigidBodySet,
 ) {
-    if !authority.is_finite() || authority <= 0.001
-        || !natural_freq.is_finite() || natural_freq <= 0.0 || !damping_ratio.is_finite()
-        || !max_torque.is_finite() || !dt.is_finite() || dt <= 0.0
-        || !target_world_rot.is_finite()
+    if !authority.is_finite() || authority <= 0.001 || !natural_freq.is_finite()
+        || !damping_ratio.is_finite() || !max_torque.is_finite() || !dt.is_finite()
+        || dt <= 0.0 || !target_world_rot.is_finite()
     {
         return;
     }
-    let authority = authority.clamp(0.0, 1.0);
-    let natural_freq = natural_freq.clamp(0.0, 40.0);
-    let damping_ratio = damping_ratio.clamp(0.0, 3.0);
-    let max_torque = max_torque.clamp(0.0, 100_000.0);
+    let authority = authority.min(1.0);
+    let natural_freq = natural_freq.min(40.0);
+    let damping_ratio = damping_ratio.min(3.0);
+    let max_torque = max_torque.min(100_000.0);
     let dt = dt.min(0.1);
     let target_world_rot = finite_quat_or_identity(target_world_rot);
     let Some(rb) = bodies.get_mut(handle) else {
@@ -216,17 +219,19 @@ pub fn apply_world_upright_torque(
         Vec3::ZERO
     };
     let imp_damp = inertia * (-angvel * damp_blend);
-    let impulse = imp_pos + imp_damp;
+    let mut impulse = imp_pos + imp_damp;
     let max_imp = max_torque * authority * dt;
     if !impulse.is_finite() {
         return;
     }
     let len_sq = impulse.length_squared();
-    let impulse = if len_sq.is_finite() && len_sq <= max_imp * max_imp {
-        impulse
-    } else {
-        clamp_length(impulse, max_imp)
-    };
+    if len_sq > max_imp * max_imp {
+        impulse = if len_sq.is_finite() {
+            impulse / len_sq.sqrt() * max_imp
+        } else {
+            clamp_length(impulse, max_imp)
+        };
+    }
     rb.apply_torque_impulse(glam_to_na_vec(impulse), true);
 }
 
