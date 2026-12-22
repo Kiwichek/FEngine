@@ -558,7 +558,7 @@ impl Scene3DVulkanPass {
                 "scene frame index {frame_idx} is outside the configured frames in flight"
             )));
         }
-        self.validate_draw_data(scene)?;
+        self.validate_draw_data(frame_idx, scene)?;
         let (ubo_buf, ubo_mem, ubo_ds) = self.ubo_buffers[frame_idx];
         let _ = ubo_buf;
         let ubo_data = FrameUbo {
