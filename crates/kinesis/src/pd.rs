@@ -19,7 +19,11 @@ fn finite_quat_or_identity(q: Quat) -> Quat {
     if length_squared.is_finite() && length_squared > f32::MIN_POSITIVE {
         return q.normalize();
     }
-    let scale = q.to_array().into_iter().map(f32::abs).fold(0.0f32, f32::max);
+    let scale = q
+        .to_array()
+        .into_iter()
+        .map(f32::abs)
+        .fold(0.0f32, f32::max);
     if scale <= f32::MIN_POSITIVE {
         return Quat::IDENTITY;
     }
@@ -79,9 +83,13 @@ pub fn apply_joint_pd_servo(
     dt: f32,
     bodies: &mut RigidBodySet,
 ) {
-    if !natural_freq.is_finite() || natural_freq <= 0.01
-        || !damping_ratio.is_finite() || !max_torque.is_finite()
-        || !dt.is_finite() || dt <= 0.0 || !target_local_rot.is_finite()
+    if !natural_freq.is_finite()
+        || natural_freq <= 0.01
+        || !damping_ratio.is_finite()
+        || !max_torque.is_finite()
+        || !dt.is_finite()
+        || dt <= 0.0
+        || !target_local_rot.is_finite()
     {
         return;
     }
@@ -111,6 +119,9 @@ pub fn apply_joint_pd_servo(
             world_inv_inertia_mat(c),
         )
     };
+    if !parent_inv_i.is_finite() || !child_inv_i.is_finite() {
+        return;
+    }
 
     let desired_world_rot = (parent_rot * target_local_rot).normalize();
     let mut q_err = desired_world_rot * child_rot.conjugate();
@@ -135,6 +146,9 @@ pub fn apply_joint_pd_servo(
     } else {
         Mat3::IDENTITY * 0.05
     };
+    if !eff_inertia.is_finite() {
+        return;
+    }
 
     let imp_pos = eff_inertia * (desired_rel_w * pos_blend) * 2.0;
     let imp_damp = eff_inertia * (-rel_w * damp_blend);
@@ -171,16 +185,23 @@ pub fn apply_world_upright_torque(
     dt: f32,
     bodies: &mut RigidBodySet,
 ) {
-    if !authority.is_finite() || authority <= 0.001 || !natural_freq.is_finite()
-        || !damping_ratio.is_finite() || !max_torque.is_finite() || !dt.is_finite()
-        || dt <= 0.0 || !target_world_rot.is_finite()
+    if !authority.is_finite()
+        || authority <= 0.001
+        || !natural_freq.is_finite()
+        || natural_freq <= 0.01
+        || !damping_ratio.is_finite()
+        || !max_torque.is_finite()
+        || max_torque <= 0.0
+        || !dt.is_finite()
+        || dt <= 0.0
+        || !target_world_rot.is_finite()
     {
         return;
     }
-    let authority = authority.min(1.0);
-    let natural_freq = natural_freq.min(40.0);
-    let damping_ratio = damping_ratio.min(3.0);
-    let max_torque = max_torque.min(100_000.0);
+    let authority = authority.clamp(0.0, 1.0);
+    let natural_freq = natural_freq.clamp(0.0, 40.0);
+    let damping_ratio = damping_ratio.clamp(0.0, 3.0);
+    let max_torque = max_torque.clamp(0.0, 100_000.0);
     let dt = dt.min(0.1);
     let target_world_rot = finite_quat_or_identity(target_world_rot);
     let Some(rb) = bodies.get_mut(handle) else {
@@ -189,11 +210,17 @@ pub fn apply_world_upright_torque(
     let cur_rot = na_rot_to_glam(*rb.rotation());
     let angvel = na_vec_to_glam(*rb.angvel());
     let inv_i = world_inv_inertia_mat(rb);
+    if !inv_i.is_finite() {
+        return;
+    }
     let inertia = if inv_i.determinant().abs() > 1e-10 {
         inv_i.inverse()
     } else {
         Mat3::IDENTITY * 0.1
     };
+    if !inertia.is_finite() {
+        return;
+    }
 
     let mut q_err = target_world_rot.normalize() * cur_rot.conjugate();
     if q_err.w < 0.0 {
@@ -220,7 +247,7 @@ pub fn apply_world_upright_torque(
     };
     let imp_damp = inertia * (-angvel * damp_blend);
     let mut impulse = imp_pos + imp_damp;
-    let max_imp = max_torque * authority * dt;
+    let max_imp = max_torque * auth * dt;
     if !impulse.is_finite() {
         return;
     }
@@ -247,15 +274,19 @@ pub fn solve_two_bone_arm_ik(
     rest_bone_dir: Vec3,
     pole_hint: Vec3,
 ) -> (Quat, Quat) {
-    if !shoulder_pos.is_finite() || !target_pos.is_finite()
-        || !upper_len.is_finite() || !lower_len.is_finite()
-        || !rest_bone_dir.is_finite() || !pole_hint.is_finite()
-        || upper_len <= 1e-5 || lower_len <= 1e-5
+    if !shoulder_pos.is_finite()
+        || !target_pos.is_finite()
+        || !upper_len.is_finite()
+        || !lower_len.is_finite()
+        || !rest_bone_dir.is_finite()
+        || !pole_hint.is_finite()
+        || upper_len <= 1e-5
+        || lower_len <= 1e-5
     {
         return (Quat::IDENTITY, Quat::IDENTITY);
     }
-    let upper_len = upper_len.min(100.0);
-    let lower_len = lower_len.min(100.0);
+    let upper_len = upper_len.clamp(0.05, 100.0);
+    let lower_len = lower_len.clamp(0.05, 100.0);
     let Some(rest_bone_dir) = safe_normalize(rest_bone_dir) else {
         return (Quat::IDENTITY, Quat::IDENTITY);
     };
@@ -264,7 +295,7 @@ pub fn solve_two_bone_arm_ik(
         return (Quat::IDENTITY, Quat::IDENTITY);
     };
     let max_reach = (upper_len + lower_len) * 0.98;
-    let min_reach = (upper_len - lower_len).abs().max(0.05);
+    let min_reach = (upper_len - lower_len).abs().max(0.05).min(max_reach);
     let scale = to_target.abs().max_element();
     let raw_dist = if scale > max_reach {
         max_reach
@@ -280,8 +311,8 @@ pub fn solve_two_bone_arm_ik(
 
     let pole_hint = safe_normalize(pole_hint).unwrap_or_else(|| target_dir.any_orthogonal_vector());
     let projected_pole = pole_hint - target_dir * pole_hint.dot(target_dir);
-    let bend_dir = safe_normalize(projected_pole)
-        .unwrap_or_else(|| target_dir.any_orthogonal_vector());
+    let bend_dir =
+        safe_normalize(projected_pole).unwrap_or_else(|| target_dir.any_orthogonal_vector());
 
     let Some(upper_dir) = safe_normalize(target_dir * alpha.cos() + bend_dir * alpha.sin()) else {
         return (Quat::IDENTITY, Quat::IDENTITY);
@@ -292,4 +323,95 @@ pub fn solve_two_bone_arm_ik(
     let upper_rot = Quat::from_rotation_arc(rest_bone_dir, upper_dir);
     let lower_rot = Quat::from_rotation_arc(rest_bone_dir, lower_dir);
     (upper_rot, lower_rot)
+}
+
+/// Projects a target into the arm's reachable range before using the established IK pose mapping.
+/// This is useful for predictive impact points, which may lie far beyond either arm's reach.
+pub(crate) fn solve_two_bone_arm_ik_projected(
+    shoulder_pos: Vec3,
+    target_pos: Vec3,
+    upper_len: f32,
+    lower_len: f32,
+    rest_bone_dir: Vec3,
+    pole_hint: Vec3,
+) -> (Quat, Quat) {
+    if !shoulder_pos.is_finite()
+        || !target_pos.is_finite()
+        || !upper_len.is_finite()
+        || !lower_len.is_finite()
+        || !rest_bone_dir.is_finite()
+        || !pole_hint.is_finite()
+        || upper_len <= 1.0e-5
+        || lower_len <= 1.0e-5
+    {
+        return (Quat::IDENTITY, Quat::IDENTITY);
+    }
+
+    let upper_len = upper_len.clamp(0.05, 100.0);
+    let lower_len = lower_len.clamp(0.05, 100.0);
+    let to_target = target_pos - shoulder_pos;
+    let Some(target_dir) = safe_normalize(to_target).or_else(|| safe_normalize(rest_bone_dir))
+    else {
+        return (Quat::IDENTITY, Quat::IDENTITY);
+    };
+    let max_reach = (upper_len + lower_len) * 0.98;
+    let min_reach = (upper_len - lower_len).abs().max(0.05).min(max_reach);
+    let scale = to_target.abs().max_element();
+    let distance = if scale > max_reach {
+        max_reach
+    } else {
+        to_target.length()
+    }
+    .clamp(min_reach, max_reach);
+    let projected_target = shoulder_pos + target_dir * distance;
+
+    solve_two_bone_arm_ik(
+        shoulder_pos,
+        projected_target,
+        upper_len,
+        lower_len,
+        rest_bone_dir,
+        pole_hint,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solve_two_bone_arm_ik_projected;
+    use glam::Vec3;
+
+    #[test]
+    fn projected_arm_ik_reaches_near_and_far_targets_within_range() {
+        let shoulder = Vec3::new(-0.4, 1.2, 0.7);
+        let upper_len = 0.27_f32;
+        let lower_len = 0.33_f32;
+        let rest_dir = Vec3::NEG_X;
+        let min_reach = (upper_len - lower_len).abs().max(0.05);
+        let max_reach = (upper_len + lower_len) * 0.98;
+
+        for target in [
+            shoulder + Vec3::Y * 0.001,
+            shoulder + Vec3::new(2.0, 0.4, -1.0),
+        ] {
+            let offset = target - shoulder;
+            let direction = offset.try_normalize().unwrap_or(rest_dir);
+            let expected = shoulder + direction * offset.length().clamp(min_reach, max_reach);
+            let (upper, lower) = solve_two_bone_arm_ik_projected(
+                shoulder,
+                target,
+                upper_len,
+                lower_len,
+                rest_dir,
+                Vec3::Y,
+            );
+            let endpoint = shoulder + upper * rest_dir * upper_len + lower * rest_dir * lower_len;
+
+            assert!(upper.is_finite() && upper.is_normalized());
+            assert!(lower.is_finite() && lower.is_normalized());
+            assert!(
+                endpoint.distance(expected) < 1.0e-4,
+                "endpoint {endpoint:?} should reach projection {expected:?} for {target:?}"
+            );
+        }
+    }
 }
