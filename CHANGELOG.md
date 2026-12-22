@@ -5,6 +5,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Added a visible `Hot Reload` control to the Editor top bar. It can enable or
+  disable automatic project watching, retry watcher initialization, and display
+  the last initialization error.
+
 ## [0.1.0-alpha.1] - 2026-12-22
 
 Windows x64 alpha release of the FEngine Editor.

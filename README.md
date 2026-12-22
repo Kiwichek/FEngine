@@ -19,6 +19,13 @@ All crates are vendored offline in `libs/`.
 cargo run -p fengine-editor --offline
 ```
 
+## Hot reload
+
+The Editor watches the open project for file changes by default. Luau scripts
+are reloaded automatically when they change. Use the `Hot Reload: On` button in
+the top menu bar to disable or re-enable the watcher; if the watcher cannot be
+started, the button changes to `Hot Reload: Retry` and shows the error on hover.
+
 ## Windows Editor release
 
 Authorized users can download the Windows x64 Editor pre-release from
