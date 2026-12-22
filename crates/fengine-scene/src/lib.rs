@@ -1,7 +1,7 @@
 pub mod mesh;
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use fengine_math::{Mat4, Quat, Transform, Vec3};
