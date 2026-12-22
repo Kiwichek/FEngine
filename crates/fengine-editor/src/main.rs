@@ -71,6 +71,35 @@ enum PlayState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotReloadStatus {
+    Disabled,
+    Active,
+    Unavailable,
+}
+
+impl HotReloadStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Hot Reload: Off",
+            Self::Active => "Hot Reload: On",
+            Self::Unavailable => "Hot Reload: Retry",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Disabled => {
+                "Watch project files and reload Luau scripts automatically. Click to enable."
+            }
+            Self::Active => {
+                "Watch project files and reload Luau scripts automatically. Click to disable."
+            }
+            Self::Unavailable => "Hot reload could not start. Click to retry.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditorGizmoTool {
     Translate,
     Rotate,
@@ -254,19 +283,19 @@ struct FEngineEditor {
     vfs: VfsManager,
     watcher_root: PathBuf,
     watcher: Option<HotReloadWatcher>,
+    hot_reload_enabled: bool,
+    hot_reload_error: Option<String>,
     mesh_cache: MeshCache,
     trusted_external_models: std::collections::HashSet<PathBuf>,
 }
 
 impl FEngineEditor {
     fn new(project_root: PathBuf) -> Self {
-        let watcher = match HotReloadWatcher::new(&project_root) {
-            Ok(w) => Some(w),
-            Err(err) => {
-                log::warn!("HotReloadWatcher disabled: {err}");
-                None
-            }
-        };
+        let hot_reload_enabled = true;
+        let (watcher, hot_reload_error) = Self::create_hot_reload_watcher(
+            &project_root,
+            hot_reload_enabled,
+        );
         let default_parent = project_root
             .parent()
             .map(PathBuf::from)
@@ -307,8 +336,72 @@ impl FEngineEditor {
             vfs: VfsManager::new(project_root.clone()),
             watcher_root: project_root,
             watcher,
+            hot_reload_enabled,
+            hot_reload_error,
             mesh_cache: MeshCache::new(),
             trusted_external_models: std::collections::HashSet::new(),
+        }
+    }
+
+    fn create_hot_reload_watcher(
+        root: &Path,
+        enabled: bool,
+    ) -> (Option<HotReloadWatcher>, Option<String>) {
+        if !enabled {
+            return (None, None);
+        }
+
+        match HotReloadWatcher::new(root) {
+            Ok(watcher) => (Some(watcher), None),
+            Err(error) => {
+                log::warn!("HotReloadWatcher disabled: {error}");
+                (None, Some(error.to_string()))
+            }
+        }
+    }
+
+    fn refresh_hot_reload_watcher(&mut self) {
+        let (watcher, error) = Self::create_hot_reload_watcher(
+            &self.watcher_root,
+            self.hot_reload_enabled,
+        );
+        self.watcher = watcher;
+        self.hot_reload_error = error;
+    }
+
+    fn toggle_hot_reload(&mut self) {
+        // If initialization failed, keep the setting enabled and let the button
+        // retry without requiring the user to toggle the feature twice.
+        if self.hot_reload_enabled && self.watcher.is_none() {
+            self.refresh_hot_reload_watcher();
+            return;
+        }
+
+        self.hot_reload_enabled = !self.hot_reload_enabled;
+        self.refresh_hot_reload_watcher();
+        log::info!(
+            "Hot reload {}",
+            if self.hot_reload_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
+    }
+
+    fn hot_reload_status(&self) -> HotReloadStatus {
+        hot_reload_status(self.hot_reload_enabled, self.watcher.is_some())
+    }
+
+    fn hot_reload_tooltip(&self) -> String {
+        if self.hot_reload_status() == HotReloadStatus::Unavailable {
+            format!(
+                "{} Last error: {}",
+                HotReloadStatus::Unavailable.tooltip(),
+                self.hot_reload_error.as_deref().unwrap_or("unknown error")
+            )
+        } else {
+            self.hot_reload_status().tooltip().to_string()
         }
     }
 
@@ -677,7 +770,7 @@ impl FEngineEditor {
         self.trusted_external_models.clear();
         self.watcher_root = root_dir.clone();
         self.asset_browser = AssetBrowserState::new(root_dir.clone());
-        self.watcher = HotReloadWatcher::new(&root_dir).ok();
+        self.refresh_hot_reload_watcher();
 
         if let Some(snapshot) = loaded_scene {
             world.restore(snapshot);
@@ -728,6 +821,42 @@ impl FEngineEditor {
                 false
             }
         }
+    }
+}
+
+fn hot_reload_status(enabled: bool, watcher_available: bool) -> HotReloadStatus {
+    if !enabled {
+        HotReloadStatus::Disabled
+    } else if watcher_available {
+        HotReloadStatus::Active
+    } else {
+        HotReloadStatus::Unavailable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hot_reload_status, HotReloadStatus};
+
+    #[test]
+    fn hot_reload_status_reflects_toggle_and_watcher_state() {
+        assert_eq!(
+            hot_reload_status(false, false),
+            HotReloadStatus::Disabled
+        );
+        assert_eq!(hot_reload_status(false, true), HotReloadStatus::Disabled);
+        assert_eq!(hot_reload_status(true, true), HotReloadStatus::Active);
+        assert_eq!(
+            hot_reload_status(true, false),
+            HotReloadStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn hot_reload_status_labels_are_actionable() {
+        assert_eq!(HotReloadStatus::Disabled.label(), "Hot Reload: Off");
+        assert_eq!(HotReloadStatus::Active.label(), "Hot Reload: On");
+        assert_eq!(HotReloadStatus::Unavailable.label(), "Hot Reload: Retry");
     }
 }
 
@@ -1964,6 +2093,20 @@ impl GameCallbacks for FEngineEditor {
                         ui.close();
                     }
                 });
+
+                let hot_reload_status = self.hot_reload_status();
+                let hot_reload_color = match hot_reload_status {
+                    HotReloadStatus::Active => Color32::from_rgb(120, 220, 150),
+                    HotReloadStatus::Disabled => ui.visuals().text_color(),
+                    HotReloadStatus::Unavailable => Color32::from_rgb(240, 170, 90),
+                };
+                if ui
+                    .button(RichText::new(hot_reload_status.label()).color(hot_reload_color))
+                    .on_hover_text(self.hot_reload_tooltip())
+                    .clicked()
+                {
+                    self.toggle_hot_reload();
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Project Hub").clicked() {
