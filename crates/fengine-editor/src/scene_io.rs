@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use fengine_scene::{NodeId, SceneSnapshot, SceneWorld};
+use fengine_scene::{SceneSnapshot, SceneWorld};
 use fengine_scene::{LightKind, MeshKind};
 
 const MAX_SCENE_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -124,13 +124,25 @@ fn validate_snapshot(snapshot: &SceneSnapshot) -> Result<(), String> {
     for (parent_id, node) in snapshot.nodes.iter() {
         for child_id in &node.children {
             edge_count = edge_count.saturating_add(1);
-            if edge_count > expected_edges {
-                return Err("scene hierarchy has too many child references".to_string());
-            }
             if !listed_edges.insert((parent_id, *child_id)) {
                 return Err(format!("node {:?} contains duplicate child references", parent_id));
             }
         }
+    }
+    for (id, node) in snapshot.nodes.iter() {
+        if let Some(parent_id) = node.parent {
+            if !snapshot.nodes.contains_key(parent_id) {
+                return Err(format!("node {:?} references missing parent {:?}", id, parent_id));
+            }
+        }
+        for child_id in &node.children {
+            if !snapshot.nodes.contains_key(*child_id) {
+                return Err(format!("node {:?} references missing child {:?}", id, child_id));
+            }
+        }
+    }
+    if edge_count > expected_edges {
+        return Err("scene hierarchy has too many child references".to_string());
     }
     if edge_count != expected_edges {
         return Err("scene hierarchy has missing child references".to_string());
@@ -275,10 +287,14 @@ mod tests {
     fn rejects_disconnected_and_non_finite_nodes() {
         let mut world = SceneWorld::new();
         let child = world.spawn_node("child", None);
+        let other = world.spawn_node("other", None);
         let mut disconnected = world.snapshot();
         disconnected.nodes[disconnected.root].children.clear();
-        disconnected.nodes[child].parent = None;
-        assert!(validate_snapshot(&disconnected).unwrap_err().contains("non-root"));
+        disconnected.nodes[child].parent = Some(other);
+        disconnected.nodes[child].children = vec![other];
+        disconnected.nodes[other].parent = Some(child);
+        disconnected.nodes[other].children = vec![child];
+        assert!(validate_snapshot(&disconnected).unwrap_err().contains("disconnected"));
 
         let mut non_finite = world.snapshot();
         non_finite.nodes[child].transform.translation.x = f32::NAN;

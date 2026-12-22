@@ -674,7 +674,7 @@ mod tests {
         std::fs::write(dir.0.join("small.bin"), [0u8; 16]).unwrap();
         std::fs::write(
             &model,
-            r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"small.bin","byteLength":16}],"scenes":[{}],"scene":0}"#,
+            r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"small.bin","byteLength":16}]}"#,
         )
         .unwrap();
         assert!(preflight_gltf_resources(&model, &dir.0).is_ok());
