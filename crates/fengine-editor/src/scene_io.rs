@@ -295,7 +295,11 @@ mod tests {
         assert!(parse_scene_json(&json).unwrap_err().contains("duplicate child"));
 
         let mut missing_parent = world.snapshot();
-        missing_parent.nodes[child].parent = Some(NodeId::null());
+        let missing_parent_id = missing_parent
+            .nodes
+            .insert(fengine_scene::Node::empty("missing", None));
+        missing_parent.nodes.remove(missing_parent_id);
+        missing_parent.nodes[child].parent = Some(missing_parent_id);
         let json = serde_json::to_string(&missing_parent).unwrap();
         assert!(parse_scene_json(&json).unwrap_err().contains("missing parent"));
     }

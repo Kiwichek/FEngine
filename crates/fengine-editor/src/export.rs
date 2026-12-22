@@ -1300,7 +1300,7 @@ fn copy_project_content(
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
         }
-        write_text_file(&scene_dst, json)?;
+        write_text_file(&scene_dst, &json)?;
         push_worker_log(
             worker,
             None,
