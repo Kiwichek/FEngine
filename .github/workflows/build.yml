@@ -7,7 +7,7 @@ on:
 
 jobs:
   windows:
-    name: Windows — test + build player
+    name: Windows — tests + build editor and player
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,6 +17,10 @@ jobs:
         run: cargo test --workspace --locked --offline
       - name: Build player binary (debug, offline vendored deps)
         run: cargo build -p fengine-player --bin fengine-player --locked --offline
+      - name: Build Windows editor (release profile)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build -p fengine-editor --bin fengine-editor --release --locked --offline
 
   android-check:
     name: Android — type-check both ABIs

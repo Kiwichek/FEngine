@@ -1,0 +1,104 @@
+name: Windows Editor Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  windows-editor:
+    name: Build Windows x64 Editor
+    runs-on: windows-latest
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Install Rust (MSVC host, default on windows-latest)
+        run: rustup update stable
+
+      - name: Verify tag matches workspace version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            throw 'Could not read workspace.package.version from Cargo.toml'
+          }
+          $workspaceVersion = $Matches[1]
+          $tagVersion = $env:RELEASE_TAG -replace '^v', ''
+          if ($tagVersion -ne $workspaceVersion) {
+            throw "Release tag $env:RELEASE_TAG does not match workspace version $workspaceVersion"
+          }
+
+      - name: Workspace unit and integration tests
+        run: cargo test --workspace --locked --offline
+
+      - name: Build Windows editor (release profile)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build -p fengine-editor --bin fengine-editor --release --locked --offline
+
+      - name: Package editor and license files
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $version = $env:RELEASE_TAG -replace '^v', ''
+          $assetName = "FEngineEditor-$env:RELEASE_TAG-windows-x64.exe"
+          $zipName = "FEngineEditor-$env:RELEASE_TAG-windows-x64.zip"
+          $stage = Join-Path $env:RUNNER_TEMP "FEngineEditor-$env:RELEASE_TAG"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $editor = Join-Path $PWD 'target\release\fengine-editor.exe'
+          if (-not (Test-Path $editor -PathType Leaf)) {
+            throw "Release editor executable was not produced: $editor"
+          }
+          Copy-Item $editor (Join-Path $env:RUNNER_TEMP $assetName)
+          Copy-Item $editor (Join-Path $stage 'FEngineEditor.exe')
+          Copy-Item README.md, LICENSE, THIRD_PARTY_LICENSES.md, CHANGELOG.md $stage
+          @(
+            "Product: FEngine Editor"
+            "Version: $version"
+            "Tag: $env:RELEASE_TAG"
+            "Target: x86_64-pc-windows-msvc"
+            "Commit: $(git rev-parse HEAD)"
+          ) | Set-Content -Path (Join-Path $stage 'BUILD_INFO.txt') -Encoding utf8
+
+          $zipPath = Join-Path $env:RUNNER_TEMP $zipName
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal
+          $sumPath = Join-Path $env:RUNNER_TEMP "SHA256SUMS-$env:RELEASE_TAG.txt"
+          @($assetName, $zipName) | ForEach-Object {
+            $hash = (Get-FileHash (Join-Path $env:RUNNER_TEMP $_) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $_"
+          } | Set-Content -Path $sumPath -Encoding ascii
+
+      - name: Publish private Windows Editor pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: FEngine Editor ${{ inputs.tag || github.ref_name }} (Windows x64)
+          prerelease: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            Private, unsigned Windows x64 alpha release of the FEngine Editor. Requires a Vulkan-capable graphics driver.
+
+            Download the ZIP, extract all files, and run `FEngineEditor.exe`. The package includes the project README, proprietary license, third-party license inventory, and build metadata.
+
+            Android and iOS binaries are not included in this release. Redistribution of FEngine source or binaries requires prior written permission; see `LICENSE`.
+          files: |
+            ${{ runner.temp }}/FEngineEditor-${{ inputs.tag || github.ref_name }}-windows-x64.exe
+            ${{ runner.temp }}/FEngineEditor-${{ inputs.tag || github.ref_name }}-windows-x64.zip
+            ${{ runner.temp }}/SHA256SUMS-${{ inputs.tag || github.ref_name }}.txt

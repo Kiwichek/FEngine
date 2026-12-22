@@ -19,6 +19,15 @@ All crates are vendored offline in `libs/`.
 cargo run -p fengine-editor --offline
 ```
 
+## Windows Editor release
+
+Authorized users can download the Windows x64 Editor pre-release from
+[GitHub Releases](https://github.com/Kiwichek/FEngine/releases). Extract the ZIP
+and run `FEngineEditor.exe`; the package contains the README, license texts and
+build metadata. The release is unsigned, so Windows SmartScreen may show a warning.
+The Editor requires a Vulkan-capable graphics driver. FEngine source and binaries
+are proprietary; redistribution requires prior written permission (see `LICENSE`).
+
 The `.toolchain/` folder (Rust + Android SDK/NDK + JDK + Gradle +
 MinGW, ~5.5 GB) is intentionally not committed to git. Recreate it
 with one command, then load it into your shell:

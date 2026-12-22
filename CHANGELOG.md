@@ -5,9 +5,34 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.1] - 2026-12-22
+
+Windows x64 alpha release of the FEngine Editor.
+
+### Added
+- Kinesis balance and recovery now account for motion relative to a moving support;
+  added bounded arm IK targets and recovery from corrupt runtime body state.
+- Hardened project asset, scene, glTF/GLB, Luau, audio, Vulkan and VFS input handling,
+  including a Windows empty-memory-map fix.
+- Added regression tests for malformed assets, unsafe paths, scripting budgets,
+  Kinesis recovery, moving platforms and renderer input validation.
+- Added a reproducible Windows x64 Editor release package workflow.
+
+### Fixed
+- Preserved vendored dependency checksum integrity across Windows Git checkouts.
+- Fixed Kinesis arm-hold release checks to compare the world-space joint anchors.
+
 ### Changed
 - Switched to a proprietary license (`LICENSE`, FEngine Team); removed
   all sale and transfer-of-rights materials.
+
+### Release notes
+- This is a private, unsigned Windows x64 pre-release. Extract the ZIP and run
+  `FEngineEditor.exe`; the package includes the README and applicable license texts.
+- Android and iOS binaries are not included. Android targets are type-checked in CI;
+  iOS builds still require macOS and Xcode and are not verified end-to-end.
+- The source and binary are proprietary and are for authorized repository users;
+  redistribution requires written permission.
 
 ## [0.1.0-alpha] - 2026-12-13
 
