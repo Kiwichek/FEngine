@@ -1424,7 +1424,15 @@ impl KinesisCharacter {
         query_pipeline: &QueryPipeline,
     ) -> [Option<Vec3>; 2] {
         let mut out_targets = [None, None];
-        let exclude_self = |h: ColliderHandle, _c: &Collider| !self.rig.contains_collider(h);
+        let rig = &self.rig;
+        let injury_timers = &self.bone_injury_timer;
+        let rig_mass = self.safe_rig_mass();
+        let muscle_strength = self.config.muscle_strength;
+        let grab_enabled = self.config.grab_enabled;
+        let grab_radius = self.config.grab_radius;
+        let grab_max_hold_secs = self.config.grab_max_hold_secs;
+        let grab_cooldown = self.grab_cooldown;
+        let exclude_self = |h: ColliderHandle, _c: &Collider| !rig.contains_collider(h);
         let filter = QueryFilter::new()
             .exclude_sensors()
             .predicate(&exclude_self);
@@ -1449,9 +1457,9 @@ impl KinesisCharacter {
                                 grab_slot: &mut Option<GrabConstraint>,
                                 target_out: &mut Option<Vec3>| {
             let shoulder = chest_pos + chest_rot * Vec3::new(rest_dir.x * 0.18, 0.07, 0.0);
-            let hand_handle = self.rig.body(hand_bone);
+            let hand_handle = rig.body(hand_bone);
             let hand = &bodies[hand_handle];
-            let palm = &colliders[self.rig.collider(hand_bone)];
+            let palm = &colliders[rig.collider(hand_bone)];
             let hand_pos = na_vec_to_glam(*hand.translation());
 
             let target = if let Some(grip) = grab_slot {
@@ -1462,9 +1470,9 @@ impl KinesisCharacter {
                     if collider.parent() != Some(joint.body2) || collider.is_sensor() {
                         return None;
                     }
-                    let injury = self.bone_injury_timer[hand_bone as usize]
-                        .max(self.bone_injury_timer[lower_bone as usize]).clamp(0.0, 1.0);
-                    let capacity = self.safe_rig_mass() * 9.81 * self.config.muscle_strength.max(0.2)
+                    let injury = injury_timers[hand_bone as usize]
+                        .max(injury_timers[lower_bone as usize]).clamp(0.0, 1.0);
+                    let capacity = rig_mass * 9.81 * muscle_strength.max(0.2)
                         * (1.0 - 0.6 * injury);
                     let impulse = joint.impulses.fixed_rows::<3>(0).norm();
                     let load = impulse / (grip.previous_dt * capacity);
@@ -1477,8 +1485,8 @@ impl KinesisCharacter {
                 let standing = (sense.left_grounded || sense.right_grounded)
                     && sense.pelvis_up_dot > 0.72 && grip.held_secs > 0.6;
                 match anchor {
-                    Some(pt) if self.config.grab_enabled && !standing
-                        && grip.strain < 0.15 && grip.held_secs < self.config.grab_max_hold_secs
+                    Some(pt) if grab_enabled && !standing
+                        && grip.strain < 0.15 && grip.held_secs < grab_max_hold_secs
                         && pt.distance(hand_pos) < 0.24 => pt,
                     _ => {
                         if joints.get(grip.joint_handle).is_some() {
@@ -1490,14 +1498,14 @@ impl KinesisCharacter {
                     }
                 }
             } else {
-                if self.grab_cooldown > 0.0 || !self.config.grab_enabled || self.config.grab_radius <= 0.0 {
+                if grab_cooldown > 0.0 || !grab_enabled || grab_radius <= 0.0 {
                     return;
                 }
                 let mut best: Option<(ColliderHandle, RigidBodyHandle, Vec3, f32)> = None;
                 let search = if assist_collider.is_some() { shoulder } else { hand_pos };
                 query_pipeline.intersections_with_shape(
                     bodies, colliders, &Isometry::translation(search.x, search.y, search.z),
-                    &Ball::new(self.config.grab_radius), filter.groups(palm.collision_groups()),
+                    &Ball::new(grab_radius), filter.groups(palm.collision_groups()),
                     |handle| {
                         let Some(collider) = colliders.get(handle) else { return true; };
                         if let Some(body) = collider.parent().filter(|body| bodies.get(*body).is_some()) {
