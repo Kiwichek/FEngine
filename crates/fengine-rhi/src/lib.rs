@@ -16,6 +16,8 @@ pub const VIEWPORT_TEXTURE_ID: u64 = 1 | (1u64 << 63);
 pub enum RhiError {
     #[error("RHI initialization failed: {0}")]
     Init(String),
+    #[error("invalid render input: {0}")]
+    InvalidInput(String),
     #[error("Swapchain/surface error: {0}")]
     Surface(String),
     #[error("Shader compilation failed: {0}")]

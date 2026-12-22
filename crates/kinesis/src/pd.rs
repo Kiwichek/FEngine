@@ -11,6 +11,57 @@ fn world_inv_inertia_mat(rb: &RigidBody) -> Mat3 {
     Mat3::from_cols(c0, c1, c2)
 }
 
+fn finite_quat_or_identity(q: Quat) -> Quat {
+    if !q.is_finite() {
+        return Quat::IDENTITY;
+    }
+    let length_squared = q.length_squared();
+    if length_squared.is_finite() && length_squared > f32::MIN_POSITIVE {
+        return q.normalize();
+    }
+    let scale = q.to_array().into_iter().map(f32::abs).fold(0.0f32, f32::max);
+    if scale <= f32::MIN_POSITIVE {
+        return Quat::IDENTITY;
+    }
+    let scaled = q / scale;
+    let length = scaled.length();
+    if length.is_finite() && length > f32::MIN_POSITIVE {
+        scaled / length
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+fn safe_normalize(v: Vec3) -> Option<Vec3> {
+    if !v.is_finite() {
+        return None;
+    }
+    let scale = v.abs().max_element();
+    if scale <= f32::MIN_POSITIVE {
+        return None;
+    }
+    let scaled = v / scale;
+    let length = scaled.length();
+    (length.is_finite() && length > f32::MIN_POSITIVE).then_some(scaled / length)
+}
+
+fn clamp_length(v: Vec3, max_length: f32) -> Vec3 {
+    let scale = v.abs().max_element();
+    if scale <= max_length {
+        let length = v.length();
+        if length > max_length {
+            v * (max_length / length)
+        } else {
+            v
+        }
+    } else if scale > 0.0 {
+        let scaled = v / scale;
+        scaled * (max_length / scaled.length())
+    } else {
+        Vec3::ZERO
+    }
+}
+
 /// Exact reduced-inertia semi-implicit Quaternion PD internal muscle servo.
 ///
 /// Uses Rapier's actual `effective_world_inv_inertia_sqrt` for both parent and child:
@@ -28,9 +79,17 @@ pub fn apply_joint_pd_servo(
     dt: f32,
     bodies: &mut RigidBodySet,
 ) {
-    if natural_freq <= 0.01 || dt <= 0.0 {
+    if !natural_freq.is_finite() || natural_freq <= 0.01
+        || !damping_ratio.is_finite() || !max_torque.is_finite()
+        || !dt.is_finite() || dt <= 0.0 || !target_local_rot.is_finite()
+    {
         return;
     }
+    let natural_freq = natural_freq.min(40.0);
+    let damping_ratio = damping_ratio.clamp(0.0, 3.0);
+    let max_torque = max_torque.clamp(0.0, 100_000.0);
+    let dt = dt.min(0.1);
+    let target_local_rot = finite_quat_or_identity(target_local_rot);
 
     let (parent_rot, parent_angvel, parent_inv_i) = {
         let Some(p) = bodies.get(parent_handle) else {
@@ -79,12 +138,17 @@ pub fn apply_joint_pd_servo(
 
     let imp_pos = eff_inertia * (desired_rel_w * pos_blend) * 2.0;
     let imp_damp = eff_inertia * (-rel_w * damp_blend);
-    let mut impulse = imp_pos + imp_damp;
+    let impulse = imp_pos + imp_damp;
     let max_imp = max_torque * dt;
     let len_sq = impulse.length_squared();
-    if len_sq > max_imp * max_imp {
-        impulse = impulse / len_sq.sqrt() * max_imp;
+    if !impulse.is_finite() {
+        return;
     }
+    let impulse = if len_sq.is_finite() && len_sq <= max_imp * max_imp {
+        impulse
+    } else {
+        clamp_length(impulse, max_imp)
+    };
 
     let na_imp = glam_to_na_vec(impulse);
     if let Some(c) = bodies.get_mut(child_handle) {
@@ -107,9 +171,18 @@ pub fn apply_world_upright_torque(
     dt: f32,
     bodies: &mut RigidBodySet,
 ) {
-    if authority <= 0.001 || dt <= 0.0 {
+    if !authority.is_finite() || authority <= 0.001 || !natural_freq.is_finite()
+        || !damping_ratio.is_finite() || !max_torque.is_finite() || !dt.is_finite()
+        || dt <= 0.0 || !target_world_rot.is_finite()
+    {
         return;
     }
+    let authority = authority.min(1.0);
+    let natural_freq = natural_freq.min(40.0);
+    let damping_ratio = damping_ratio.min(3.0);
+    let max_torque = max_torque.min(100_000.0);
+    let dt = dt.min(0.1);
+    let target_world_rot = finite_quat_or_identity(target_world_rot);
     let Some(rb) = bodies.get_mut(handle) else {
         return;
     };
@@ -148,8 +221,16 @@ pub fn apply_world_upright_torque(
     let imp_damp = inertia * (-angvel * damp_blend);
     let mut impulse = imp_pos + imp_damp;
     let max_imp = max_torque * authority * dt;
-    if impulse.length_squared() > max_imp * max_imp {
-        impulse = impulse.normalize_or_zero() * max_imp;
+    if !impulse.is_finite() {
+        return;
+    }
+    let len_sq = impulse.length_squared();
+    if len_sq > max_imp * max_imp {
+        impulse = if len_sq.is_finite() {
+            impulse / len_sq.sqrt() * max_imp
+        } else {
+            clamp_length(impulse, max_imp)
+        };
     }
     rb.apply_torque_impulse(glam_to_na_vec(impulse), true);
 }
@@ -166,36 +247,49 @@ pub fn solve_two_bone_arm_ik(
     rest_bone_dir: Vec3,
     pole_hint: Vec3,
 ) -> (Quat, Quat) {
-    let to_target = target_pos - shoulder_pos;
-    let max_reach = (upper_len + lower_len) * 0.98;
-    let min_reach = (upper_len - lower_len).abs().max(0.05);
-    let dist = to_target.length().clamp(min_reach, max_reach);
-    let target_dir = to_target.normalize_or_zero();
-    if target_dir.length_squared() < 0.01 {
+    if !shoulder_pos.is_finite() || !target_pos.is_finite()
+        || !upper_len.is_finite() || !lower_len.is_finite()
+        || !rest_bone_dir.is_finite() || !pole_hint.is_finite()
+        || upper_len <= 1e-5 || lower_len <= 1e-5
+    {
         return (Quat::IDENTITY, Quat::IDENTITY);
     }
+    let upper_len = upper_len.min(100.0);
+    let lower_len = lower_len.min(100.0);
+    let Some(rest_bone_dir) = safe_normalize(rest_bone_dir) else {
+        return (Quat::IDENTITY, Quat::IDENTITY);
+    };
+    let to_target = target_pos - shoulder_pos;
+    let Some(target_dir) = safe_normalize(to_target) else {
+        return (Quat::IDENTITY, Quat::IDENTITY);
+    };
+    let max_reach = (upper_len + lower_len) * 0.98;
+    let min_reach = (upper_len - lower_len).abs().max(0.05);
+    let scale = to_target.abs().max_element();
+    let raw_dist = if scale > max_reach {
+        max_reach
+    } else {
+        to_target.length()
+    };
+    let dist = raw_dist.clamp(min_reach, max_reach);
 
     let cos_alpha = ((upper_len * upper_len + dist * dist - lower_len * lower_len)
         / (2.0 * upper_len * dist))
         .clamp(-1.0, 1.0);
     let alpha = cos_alpha.acos();
 
-    let bend_dir = (pole_hint - target_dir * pole_hint.dot(target_dir)).normalize_or_zero();
-    let bend_dir = if bend_dir.length_squared() > 0.01 {
-        bend_dir
-    } else {
-        target_dir.any_orthogonal_vector().normalize()
-    };
+    let pole_hint = safe_normalize(pole_hint).unwrap_or_else(|| target_dir.any_orthogonal_vector());
+    let projected_pole = pole_hint - target_dir * pole_hint.dot(target_dir);
+    let bend_dir = safe_normalize(projected_pole)
+        .unwrap_or_else(|| target_dir.any_orthogonal_vector());
 
-    let upper_dir = (target_dir * alpha.cos() + bend_dir * alpha.sin()).normalize();
+    let Some(upper_dir) = safe_normalize(target_dir * alpha.cos() + bend_dir * alpha.sin()) else {
+        return (Quat::IDENTITY, Quat::IDENTITY);
+    };
     let elbow_pos = shoulder_pos + upper_dir * upper_len;
-    let lower_dir = (target_pos - elbow_pos).normalize_or_zero();
+    let lower_dir = safe_normalize(target_pos - elbow_pos).unwrap_or(upper_dir);
 
-    let upper_rot = Quat::from_rotation_arc(rest_bone_dir.normalize(), upper_dir);
-    let lower_rot = if lower_dir.length_squared() > 0.01 {
-        Quat::from_rotation_arc(rest_bone_dir.normalize(), lower_dir)
-    } else {
-        upper_rot
-    };
+    let upper_rot = Quat::from_rotation_arc(rest_bone_dir, upper_dir);
+    let lower_rot = Quat::from_rotation_arc(rest_bone_dir, lower_dir);
     (upper_rot, lower_rot)
 }

@@ -172,6 +172,8 @@ fn split_binary_gltf(mut data: &[u8]) -> Result<(&[u8], Option<&[u8]>), Error> {
     Ok((json, bin))
 }
 
+const MAX_READER_GLB_BYTES: u32 = 64 * 1024 * 1024;
+
 impl<'a> Glb<'a> {
     /// Writes binary glTF to a writer.
     pub fn to_writer<W>(&self, mut writer: W) -> Result<(), crate::Error>
@@ -249,8 +251,14 @@ impl<'a> Glb<'a> {
     pub fn from_slice(mut data: &'a [u8]) -> Result<Self, crate::Error> {
         let header = Header::from_reader(&mut data)
             .and_then(|header| {
-                let contents_length = header.length as usize - Header::size_of();
-                if contents_length <= data.len() {
+                if header.length < Header::size_of() as u32 {
+                    return Err(Error::Length {
+                        length: header.length,
+                        length_read: data.len(),
+                    });
+                }
+                let contents_length = (header.length - Header::size_of() as u32) as usize;
+                if contents_length == data.len() {
                     Ok(header)
                 } else {
                     Err(Error::Length {
@@ -282,7 +290,19 @@ impl<'a> Glb<'a> {
         let header = Header::from_reader(&mut reader).map_err(crate::Error::Binary)?;
         match header.version {
             2 => {
+                if header.length < Header::size_of() as u32 {
+                    return Err(crate::Error::Binary(Error::Length {
+                        length: header.length,
+                        length_read: 0,
+                    }));
+                }
                 let glb_len = header.length - Header::size_of() as u32;
+                if glb_len > MAX_READER_GLB_BYTES {
+                    return Err(crate::Error::Binary(Error::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "GLB exceeds the 64 MiB reader allocation limit",
+                    ))));
+                }
                 let mut buf = vec![0; glb_len as usize];
                 if let Err(e) = reader.read_exact(&mut buf).map_err(Error::Io) {
                     Err(crate::Error::Binary(e))
@@ -298,6 +318,30 @@ impl<'a> Glb<'a> {
             }
             x => Err(crate::Error::Binary(Error::Version(x))),
         }
+    }
+}
+
+#[cfg(test)]
+mod hardened_parser_tests {
+    use super::Glb;
+    use std::io::Cursor;
+
+    fn header(length: u32) -> Vec<u8> {
+        let mut bytes = b"glTF".to_vec();
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn rejects_glb_header_lengths_smaller_than_the_header() {
+        assert!(Glb::from_slice(&header(11)).is_err());
+        assert!(Glb::from_reader(Cursor::new(header(0))).is_err());
+    }
+
+    #[test]
+    fn rejects_huge_reader_allocation_before_allocating_payload() {
+        assert!(Glb::from_reader(Cursor::new(header(u32::MAX))).is_err());
     }
 }
 

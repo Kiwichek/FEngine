@@ -39,7 +39,13 @@ impl AudioEngine {
     }
 
     pub fn set_master_volume(&mut self, linear: f32) {
-        self.master_volume = linear.clamp(0.0, 1.0);
+        // `f32::clamp` preserves NaN, which would pass a NaN decibel value to
+        // Kira's mixer and poison downstream audio calculations.
+        self.master_volume = if linear.is_nan() {
+            0.0
+        } else {
+            linear.clamp(0.0, 1.0)
+        };
         if let Some(mgr) = self.manager.as_mut() {
             let db = if self.master_volume <= 0.0001 {
                 Decibels::SILENCE
@@ -47,6 +53,32 @@ impl AudioEngine {
                 Decibels(20.0 * self.master_volume.log10())
             };
             mgr.main_track().set_volume(db, Tween::default());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AudioEngine;
+
+    #[test]
+    fn master_volume_is_always_finite_and_bounded() {
+        let mut engine = AudioEngine {
+            manager: None,
+            master_volume: 1.0,
+        };
+
+        for (input, expected) in [
+            (f32::NAN, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (-1.0, 0.0),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (f32::INFINITY, 1.0),
+        ] {
+            engine.set_master_volume(input);
+            assert_eq!(engine.master_volume, expected);
+            assert!(engine.master_volume.is_finite());
         }
     }
 }

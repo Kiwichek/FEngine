@@ -170,6 +170,19 @@ where
             );
         }
     }
+
+    // An image must have exactly one source. A buffer-view image also needs a
+    // MIME type because the importer cannot safely determine its decoder from
+    // arbitrary bytes alone.
+    for (i, image) in root.images.iter().enumerate() {
+        let image_path = path().field("images").index(i);
+        if image.buffer_view.is_some() == image.uri.is_some() {
+            report(&|| image_path.clone(), crate::validation::Error::Invalid);
+        }
+        if image.buffer_view.is_some() && image.mime_type.is_none() {
+            report(&|| image_path.clone(), crate::validation::Error::Missing);
+        }
+    }
 }
 
 impl Root {
@@ -368,7 +381,7 @@ where
 
 macro_rules! impl_get {
     ($ty:ty, $field:ident) => {
-        impl<'a> Get<$ty> for Root {
+        impl Get<$ty> for Root {
             fn get(&self, index: Index<$ty>) -> Option<&$ty> {
                 self.$field.get(index.value())
             }
@@ -404,6 +417,33 @@ impl_get!(Texture, textures);
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn image_source_relationships_are_validated() {
+        let mut root = Root::default();
+        root.images.push(Image {
+            buffer_view: None,
+            mime_type: None,
+            #[cfg(feature = "names")]
+            name: None,
+            uri: None,
+            extensions: None,
+            extras: Default::default(),
+        });
+        let mut errors = Vec::new();
+        root.validate(&root, Path::new, &mut |path, error| {
+            errors.push((path(), error));
+        });
+        assert!(errors.iter().any(|(_, error)| *error == validation::Error::Missing));
+
+        root.images[0].uri = Some("image.png".into());
+        root.images[0].buffer_view = Some(Index::new(0));
+        errors.clear();
+        root.validate(&root, Path::new, &mut |path, error| {
+            errors.push((path(), error));
+        });
+        assert!(errors.iter().any(|(_, error)| *error == validation::Error::Invalid));
+    }
 
     #[test]
     fn index_is_partialeq() {

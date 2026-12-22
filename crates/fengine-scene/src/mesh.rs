@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::Path;
 
 use fengine_math::Vec3;
@@ -136,10 +137,25 @@ pub fn create_uv_sphere(stacks: u32, slices: u32) -> MeshData {
 }
 
 /// Loads all mesh primitives from a glTF/GLB file, including PBR base colors, vertex colors, and textures.
+/// Resources are restricted to the model directory, or the containing project root when present.
 pub fn load_gltf_meshes(path: impl AsRef<Path>) -> Result<Vec<MeshData>, SceneError> {
     let path_ref = path.as_ref();
-    let (doc, buffers, images) = gltf::import(path_ref)
-        .map_err(|e| SceneError::GltfLoad(path_ref.display().to_string(), e.to_string()))?;
+    let asset_root = path_ref
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    load_gltf_meshes_with_root(path_ref, project_root_for(asset_root).unwrap_or(asset_root))
+}
+
+/// Loads glTF meshes while allowing external resources contained under `allowed_root`.
+/// This supports project layouts where models reference sibling files under an explicit
+/// project assets directory. Paths outside that root are rejected after canonicalization.
+pub fn load_gltf_meshes_with_root(
+    path: impl AsRef<Path>,
+    allowed_root: impl AsRef<Path>,
+) -> Result<Vec<MeshData>, SceneError> {
+    let path_ref = path.as_ref();
+    let (doc, buffers, images) = import_gltf_safely_with_root(path_ref, allowed_root.as_ref())?;
 
     let mut out = Vec::new();
     for mesh in doc.meshes() {
@@ -148,6 +164,17 @@ pub fn load_gltf_meshes(path: impl AsRef<Path>) -> Result<Vec<MeshData>, SceneEr
         let mut base_color_texture: Option<([u32; 2], Vec<u8>)> = None;
 
         for prim in mesh.primitives() {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
+                return Err(SceneError::GltfLoad(
+                    path_ref.display().to_string(),
+                    format!(
+                        "mesh {} primitive {} uses unsupported {:?} topology; only triangles are supported",
+                        mesh.index(),
+                        prim.index(),
+                        prim.mode()
+                    ),
+                ));
+            }
             let reader = prim.reader(|b| Some(&buffers[b.index()]));
             let Some(positions) = reader.read_positions() else {
                 continue;
@@ -164,6 +191,15 @@ pub fn load_gltf_meshes(path: impl AsRef<Path>) -> Result<Vec<MeshData>, SceneEr
                 .read_colors(0)
                 .map(|c| c.into_rgba_f32().collect())
                 .unwrap_or_default();
+            if normals.iter().flatten().any(|v| !v.is_finite())
+                || uvs.iter().flatten().any(|v| !v.is_finite())
+                || vcolors.iter().flatten().any(|v| !v.is_finite())
+            {
+                return Err(SceneError::GltfLoad(
+                    path_ref.display().to_string(),
+                    format!("mesh {} contains non-finite vertex attributes", mesh.index()),
+                ));
+            }
 
             let pbr = prim.material().pbr_metallic_roughness();
             let factor = pbr.base_color_factor();
@@ -178,8 +214,29 @@ pub fn load_gltf_meshes(path: impl AsRef<Path>) -> Result<Vec<MeshData>, SceneEr
                 }
             }
 
-            let base = vertices.len() as u32;
-            for (idx, pos) in positions.enumerate() {
+            let primitive_positions: Vec<[f32; 3]> = positions.collect();
+            let primitive_vertex_count = u32::try_from(primitive_positions.len()).map_err(|_| {
+                SceneError::GltfLoad(path_ref.display().to_string(), "too many primitive vertices".into())
+            })?;
+            let base = u32::try_from(vertices.len()).map_err(|_| {
+                SceneError::GltfLoad(path_ref.display().to_string(), "too many mesh vertices".into())
+            })?;
+            let total_vertices = base.checked_add(primitive_vertex_count).ok_or_else(|| {
+                SceneError::GltfLoad(path_ref.display().to_string(), "mesh vertex count overflow".into())
+            })?;
+            if total_vertices > u32::MAX {
+                return Err(SceneError::GltfLoad(
+                    path_ref.display().to_string(),
+                    "too many mesh vertices".into(),
+                ));
+            }
+            if primitive_positions.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(SceneError::GltfLoad(
+                    path_ref.display().to_string(),
+                    format!("mesh {} contains non-finite vertex positions", mesh.index()),
+                ));
+            }
+            for (idx, pos) in primitive_positions.iter().copied().enumerate() {
                 let vc = vcolors.get(idx).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
                 vertices.push(MeshVertex {
                     pos,
@@ -195,12 +252,37 @@ pub fn load_gltf_meshes(path: impl AsRef<Path>) -> Result<Vec<MeshData>, SceneEr
             }
 
             if let Some(ind_reader) = reader.read_indices() {
+                let mut primitive_index_count = 0usize;
                 for i in ind_reader.into_u32() {
-                    indices.push(base + i);
+                    primitive_index_count += 1;
+                    if i >= primitive_vertex_count {
+                        return Err(SceneError::GltfLoad(
+                            path_ref.display().to_string(),
+                            format!(
+                                "mesh {} contains index {} outside {} vertices",
+                                mesh.index(), i, primitive_vertex_count
+                            ),
+                        ));
+                    }
+                    let idx = base.checked_add(i).ok_or_else(|| {
+                        SceneError::GltfLoad(path_ref.display().to_string(), "mesh index overflow".into())
+                    })?;
+                    indices.push(idx);
+                }
+                if primitive_index_count % 3 != 0 {
+                    return Err(SceneError::GltfLoad(
+                        path_ref.display().to_string(),
+                        format!("mesh {} triangle primitive has a non-multiple-of-three index count", mesh.index()),
+                    ));
                 }
             } else {
-                let count = (vertices.len() as u32) - base;
-                for i in 0..count {
+                if primitive_vertex_count % 3 != 0 {
+                    return Err(SceneError::GltfLoad(
+                        path_ref.display().to_string(),
+                        format!("mesh {} triangle primitive has a non-multiple-of-three vertex count", mesh.index()),
+                    ));
+                }
+                for i in 0..primitive_vertex_count {
                     indices.push(base + i);
                 }
             }
@@ -221,10 +303,429 @@ pub fn load_gltf_meshes(path: impl AsRef<Path>) -> Result<Vec<MeshData>, SceneEr
     Ok(out)
 }
 
+/// Imports a glTF while constraining every filesystem resource to the selected asset root.
+/// Data URIs and embedded GLB buffer views need no filesystem access and remain supported.
+pub(crate) fn open_gltf_document(path: &Path) -> Result<gltf::Gltf, SceneError> {
+    let label = path.display().to_string();
+    let canonical_path = std::fs::canonicalize(path)
+        .map_err(|e| SceneError::GltfLoad(label.clone(), e.to_string()))?;
+    let bytes = read_regular_file_bounded(&canonical_path, MAX_GLTF_MODEL_BYTES, &label)?;
+    let gltf = gltf::Gltf::from_slice(&bytes)
+        .map_err(|e| SceneError::GltfLoad(label.clone(), e.to_string()))?;
+    validate_gltf_resource_counts(&gltf.document, &label)?;
+    Ok(gltf)
+}
+
+pub(crate) fn import_gltf_safely(
+    path: &Path,
+) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, Vec<gltf::image::Data>), SceneError> {
+    let asset_root = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    import_gltf_safely_with_root(path, project_root_for(asset_root).unwrap_or(asset_root))
+}
+
+fn import_gltf_safely_with_root(
+    path: &Path,
+    allowed_root: &Path,
+) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, Vec<gltf::image::Data>), SceneError> {
+    let canonical_path = std::fs::canonicalize(path)
+        .map_err(|e| SceneError::GltfLoad(path.display().to_string(), e.to_string()))?;
+    let label = canonical_path.display().to_string();
+    let model_bytes = read_regular_file_bounded(&canonical_path, MAX_GLTF_MODEL_BYTES, &label)?;
+    let parsed = gltf::Gltf::from_slice(&model_bytes)
+        .map_err(|e| SceneError::GltfLoad(label.clone(), e.to_string()))?;
+    validate_gltf_resource_counts(&parsed.document, &label)?;
+    let gltf::Gltf { document, blob } = parsed;
+    let base = canonical_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_base = std::fs::canonicalize(base)
+        .map_err(|e| SceneError::GltfLoad(label.clone(), format!("asset directory: {e}")))?;
+    let security_root = std::fs::canonicalize(allowed_root)
+        .map_err(|e| SceneError::GltfLoad(label.clone(), format!("allowed asset root: {e}")))?;
+    if !canonical_base.starts_with(&security_root) {
+        return Err(SceneError::GltfLoad(
+            label,
+            "glTF file is outside the allowed asset root".into(),
+        ));
+    }
+
+    let mut total_resource_bytes = 0u64;
+    let mut json = document.into_json();
+    for buffer in &mut json.buffers {
+        if let Some(uri) = buffer.uri.as_deref() {
+            if uri.starts_with("data:") {
+                add_inline_resource_size(uri, "buffer", &mut total_resource_bytes, &label)?;
+                continue;
+            }
+            if let Some(resource) = canonical_external_path(&canonical_base, &security_root, uri).map_err(|reason| {
+                SceneError::GltfLoad(label.clone(), format!("unsafe buffer URI {uri:?}: {reason}"))
+            })? {
+                let bytes = read_bounded_gltf_resource(&resource, &mut total_resource_bytes, &label)?;
+                buffer.uri = Some(format!("data:application/octet-stream;base64,{}", base64::encode(bytes)));
+            }
+        }
+    }
+    for image in &mut json.images {
+        if let Some(uri) = image.uri.as_deref() {
+            if uri.starts_with("data:") {
+                add_inline_resource_size(uri, "image", &mut total_resource_bytes, &label)?;
+                continue;
+            }
+            if let Some(resource) = canonical_external_path(&canonical_base, &security_root, uri).map_err(|reason| {
+                SceneError::GltfLoad(label.clone(), format!("unsafe image URI {uri:?}: {reason}"))
+            })? {
+                let bytes = read_bounded_gltf_resource(&resource, &mut total_resource_bytes, &label)?;
+                let mime = image
+                    .mime_type
+                    .as_ref()
+                    .map(|mime| mime.0.as_str())
+                    .or_else(|| match resource.extension().and_then(|ext| ext.to_str()) {
+                        Some(ext) if ext.eq_ignore_ascii_case("png") => Some("image/png"),
+                        Some(ext) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => Some("image/jpeg"),
+                        _ => None,
+                    })
+                    .ok_or_else(|| SceneError::GltfLoad(
+                        label.clone(),
+                        format!("cannot determine image MIME type for {uri:?}"),
+                    ))?;
+                if mime != "image/png" && mime != "image/jpeg" {
+                    return Err(SceneError::GltfLoad(
+                        label.clone(),
+                        format!("unsupported image MIME type {mime:?} for {uri:?}"),
+                    ));
+                }
+                image.uri = Some(format!("data:{mime};base64,{}", base64::encode(bytes)));
+            }
+        }
+    }
+
+    let document = gltf::Document::from_json(json)
+        .map_err(|e| SceneError::GltfLoad(label.clone(), e.to_string()))?;
+    let buffers = gltf::import_buffers(&document, Some(base), blob)
+        .map_err(|e| SceneError::GltfLoad(label.clone(), e.to_string()))?;
+    validate_gltf_image_allocations(&document, &buffers, &label)?;
+    let images = gltf::import_images(&document, Some(base), &buffers)
+        .map_err(|e| SceneError::GltfLoad(label, e.to_string()))?;
+    Ok((document, buffers, images))
+}
+
+const MAX_GLTF_MODEL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GLTF_EXTERNAL_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GLTF_TOTAL_RESOURCE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_GLTF_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_GLTF_TOTAL_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+const MAX_GLTF_BUFFERS: usize = 4_096;
+const MAX_GLTF_IMAGES: usize = 4_096;
+const MAX_GLTF_MESHES: usize = 16_384;
+const MAX_GLTF_NODES: usize = 100_000;
+const MAX_GLTF_ACCESSORS: usize = 1_000_000;
+const MAX_GLTF_PRIMITIVES: usize = 65_536;
+
+fn validate_gltf_resource_counts(document: &gltf::Document, label: &str) -> Result<(), SceneError> {
+    if document.buffers().take(MAX_GLTF_BUFFERS + 1).count() > MAX_GLTF_BUFFERS
+        || document.images().take(MAX_GLTF_IMAGES + 1).count() > MAX_GLTF_IMAGES
+        || document.meshes().take(MAX_GLTF_MESHES + 1).count() > MAX_GLTF_MESHES
+        || document.nodes().take(MAX_GLTF_NODES + 1).count() > MAX_GLTF_NODES
+        || document.accessors().take(MAX_GLTF_ACCESSORS + 1).count() > MAX_GLTF_ACCESSORS
+    {
+        return Err(SceneError::GltfLoad(
+            label.into(),
+            "glTF document exceeds a resource-count limit".into(),
+        ));
+    }
+    let mut primitive_count = 0usize;
+    for mesh in document.meshes() {
+        primitive_count = primitive_count
+            .checked_add(mesh.primitives().take(MAX_GLTF_PRIMITIVES + 1).count())
+            .ok_or_else(|| SceneError::GltfLoad(label.into(), "glTF primitive count overflow".into()))?;
+        if primitive_count > MAX_GLTF_PRIMITIVES {
+            return Err(SceneError::GltfLoad(
+                label.into(),
+                "glTF document exceeds the primitive-count limit".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_gltf_image_allocations(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    model_label: &str,
+) -> Result<(), SceneError> {
+    let mut total_pixels = 0u64;
+    for image in document.images() {
+        let encoded = match image.source() {
+            gltf::image::Source::Uri { uri, .. } => {
+                let SchemeData::Bytes(bytes) = decode_data_uri_for_dimensions(uri)
+                    .map_err(|error| SceneError::GltfLoad(model_label.into(), error))?
+                else {
+                    continue;
+                };
+                bytes
+            }
+            gltf::image::Source::View { view, .. } => {
+                let buffer = buffers.get(view.buffer().index()).ok_or_else(|| {
+                    SceneError::GltfLoad(model_label.into(), "image references a missing buffer".into())
+                })?;
+                let end = view.offset().checked_add(view.length()).ok_or_else(|| {
+                    SceneError::GltfLoad(model_label.into(), "image buffer view range overflow".into())
+                })?;
+                buffer.get(view.offset()..end).ok_or_else(|| {
+                    SceneError::GltfLoad(model_label.into(), "image buffer view is out of bounds".into())
+                })?.to_vec()
+            }
+            gltf::image::Source::Invalid => {
+                return Err(SceneError::GltfLoad(model_label.into(), "image source is invalid".into()));
+            }
+        };
+        let reader = image::ImageReader::new(std::io::Cursor::new(encoded))
+            .with_guessed_format()
+            .map_err(|error| SceneError::GltfLoad(model_label.into(), error.to_string()))?;
+        let (width, height) = reader
+            .into_dimensions()
+            .map_err(|error| SceneError::GltfLoad(model_label.into(), error.to_string()))?;
+        let pixels = u64::from(width).checked_mul(u64::from(height)).ok_or_else(|| {
+            SceneError::GltfLoad(model_label.into(), "image dimensions overflow".into())
+        })?;
+        if width == 0
+            || height == 0
+            || width > MAX_GLTF_IMAGE_DIMENSION
+            || height > MAX_GLTF_IMAGE_DIMENSION
+        {
+            return Err(SceneError::GltfLoad(
+                model_label.into(),
+                format!("image dimensions {width}x{height} exceed the 16384-pixel side limit"),
+            ));
+        }
+        total_pixels = total_pixels.checked_add(pixels).ok_or_else(|| {
+            SceneError::GltfLoad(model_label.into(), "total image pixel count overflow".into())
+        })?;
+        if total_pixels > MAX_GLTF_TOTAL_IMAGE_PIXELS {
+            return Err(SceneError::GltfLoad(
+                model_label.into(),
+                "glTF images exceed the 32-megapixel total decode limit".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+enum SchemeData {
+    Bytes(Vec<u8>),
+    External,
+}
+
+fn decode_data_uri_for_dimensions(uri: &str) -> Result<SchemeData, String> {
+    if !uri.starts_with("data:") {
+        return Ok(SchemeData::External);
+    }
+    let (metadata, payload) = uri
+        .split_once(',')
+        .ok_or_else(|| "malformed image data URI".to_string())?;
+    if metadata.ends_with(";base64") {
+        if payload.len() as u64 > MAX_GLTF_EXTERNAL_RESOURCE_BYTES * 2 {
+            return Err("base64 image URI exceeds its encoded size limit".into());
+        }
+        base64::decode(payload)
+            .map(SchemeData::Bytes)
+            .map_err(|error| format!("invalid base64 image URI: {error}"))
+    } else {
+        let decoded = urlencoding::decode(payload)
+            .map_err(|error| format!("invalid image data URI: {error}"))?;
+        Ok(SchemeData::Bytes(decoded.into_owned().into_bytes()))
+    }
+}
+
+fn add_inline_resource_size(
+    uri: &str,
+    kind: &str,
+    total: &mut u64,
+    model_label: &str,
+) -> Result<(), SceneError> {
+    // Counting encoded bytes is conservative and avoids allocating just to
+    // estimate a data URI's decoded length.
+    let size = u64::try_from(uri.len()).unwrap_or(u64::MAX);
+    if size > MAX_GLTF_EXTERNAL_RESOURCE_BYTES {
+        return Err(SceneError::GltfLoad(
+            model_label.into(),
+            format!("inline glTF {kind} exceeds the 64 MiB size limit"),
+        ));
+    }
+    *total = total
+        .checked_add(size)
+        .filter(|total| *total <= MAX_GLTF_TOTAL_RESOURCE_BYTES)
+        .ok_or_else(|| SceneError::GltfLoad(
+            model_label.into(),
+            "glTF resources exceed the 128 MiB total size limit".into(),
+        ))?;
+    Ok(())
+}
+
+fn read_bounded_gltf_resource(
+    path: &Path,
+    total: &mut u64,
+    model_label: &str,
+) -> Result<Vec<u8>, SceneError> {
+    let mut file = open_regular_file(path).map_err(|e| {
+        SceneError::GltfLoad(model_label.into(), format!("read resource {}: {e}", path.display()))
+    })?;
+    let metadata = file.metadata().map_err(|e| {
+        SceneError::GltfLoad(model_label.into(), format!("inspect resource {}: {e}", path.display()))
+    })?;
+    if !metadata.is_file() || metadata.len() > MAX_GLTF_EXTERNAL_RESOURCE_BYTES {
+        return Err(SceneError::GltfLoad(
+            model_label.into(),
+            format!("external resource {} is not a regular file or exceeds the 64 MiB size limit", path.display()),
+        ));
+    }
+    *total = total
+        .checked_add(metadata.len())
+        .filter(|total| *total <= MAX_GLTF_TOTAL_RESOURCE_BYTES)
+        .ok_or_else(|| SceneError::GltfLoad(
+            model_label.into(),
+            "glTF resources exceed the 128 MiB total size limit".into(),
+        ))?;
+
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_GLTF_EXTERNAL_RESOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| SceneError::GltfLoad(model_label.into(), format!("read resource {}: {e}", path.display())))?;
+    if bytes.len() as u64 > MAX_GLTF_EXTERNAL_RESOURCE_BYTES {
+        return Err(SceneError::GltfLoad(
+            model_label.into(),
+            format!("external resource {} exceeded the 64 MiB size limit while reading", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "resource is not a regular, non-symlink file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    model_label: &str,
+) -> Result<Vec<u8>, SceneError> {
+    let mut file = open_regular_file(path).map_err(|e| {
+        SceneError::GltfLoad(model_label.into(), format!("read {}: {e}", path.display()))
+    })?;
+    let metadata = file.metadata().map_err(|e| {
+        SceneError::GltfLoad(model_label.into(), format!("inspect {}: {e}", path.display()))
+    })?;
+    if metadata.len() > max_bytes {
+        return Err(SceneError::GltfLoad(
+            model_label.into(),
+            format!("{} exceeds the {} byte size limit", path.display(), max_bytes),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| SceneError::GltfLoad(model_label.into(), format!("read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(SceneError::GltfLoad(
+            model_label.into(),
+            format!("{} exceeded its size limit while reading", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn validate_external_uri(asset_root: &Path, uri: &str) -> Result<(), String> {
+    canonical_external_path(asset_root, asset_root, uri).map(|_| ())
+}
+
+fn canonical_external_path(
+    resource_base: &Path,
+    allowed_root: &Path,
+    uri: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if uri.starts_with("data:") {
+        return Ok(None);
+    }
+
+    let file_uri_path = uri
+        .strip_prefix("file://")
+        .or_else(|| uri.strip_prefix("file:"));
+    let decoded;
+    let raw_path = if let Some(path) = file_uri_path {
+        decoded = urlencoding::decode(path)
+            .map_err(|e| format!("invalid file URI encoding: {e}"))?;
+        decoded.as_ref()
+    } else if uri.contains(':') {
+        // The glTF importer rejects unsupported schemes without reading from disk.
+        return Ok(None);
+    } else {
+        decoded = urlencoding::decode(uri).map_err(|e| format!("invalid percent encoding: {e}"))?;
+        decoded.as_ref()
+    };
+
+    let requested = Path::new(raw_path);
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        resource_base.join(requested)
+    };
+    let resolved = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("resource cannot be resolved safely: {e}"))?;
+    if !resolved.starts_with(allowed_root) {
+        return Err("resource resolves outside the model directory".into());
+    }
+    if !resolved.is_file() {
+        return Err("resource is not a regular file".into());
+    }
+    Ok(Some(resolved))
+}
+
+fn project_root_for(asset_dir: &Path) -> Option<&Path> {
+    asset_dir
+        .ancestors()
+        .find(|dir| dir.join("project.fproj").is_file())
+}
+
 fn gltf_image_to_rgba8(img: &gltf::image::Data) -> Option<Vec<u8>> {
     use gltf::image::Format;
     let pixel_count = (img.width as usize).checked_mul(img.height as usize)?;
-    let mut out = Vec::with_capacity(pixel_count * 4);
+    let output_len = pixel_count.checked_mul(4)?;
+    let expected_input = pixel_count.checked_mul(match img.format {
+        Format::R8G8B8A8 => 4,
+        Format::R8G8B8 => 3,
+        Format::R8G8 => 2,
+        Format::R8 => 1,
+        _ => return None,
+    })?;
+    if img.pixels.len() != expected_input {
+        return None;
+    }
+    let mut out = Vec::with_capacity(output_len);
     match img.format {
         Format::R8G8B8A8 => return Some(img.pixels.clone()),
         Format::R8G8B8 => {
@@ -244,5 +745,131 @@ fn gltf_image_to_rgba8(img: &gltf::image::Data) -> Option<Vec<u8>> {
         }
         _ => return None,
     }
-    Some(out)
+    (out.len() == output_len).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_asset_dir() -> std::path::PathBuf {
+        let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fengine-scene-gltf-uri-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn malformed_image_payload_is_rejected() {
+        let image = gltf::image::Data {
+            pixels: vec![1, 2, 3],
+            format: gltf::image::Format::R8G8B8A8,
+            width: 1,
+            height: 1,
+        };
+        assert!(gltf_image_to_rgba8(&image).is_none());
+    }
+
+    #[test]
+    fn image_conversion_checks_size_and_channels() {
+        let image = gltf::image::Data {
+            pixels: vec![5, 10, 15],
+            format: gltf::image::Format::R8G8B8,
+            width: 1,
+            height: 1,
+        };
+        assert_eq!(gltf_image_to_rgba8(&image), Some(vec![5, 10, 15, 255]));
+    }
+
+    #[test]
+    fn external_gltf_resources_must_stay_under_asset_directory() {
+        let parent = test_asset_dir();
+        let asset_dir = parent.join("model");
+        std::fs::create_dir_all(&asset_dir).unwrap();
+        let inside = asset_dir.join("mesh data.bin");
+        let outside = parent.join("secret.bin");
+        std::fs::write(&inside, b"mesh").unwrap();
+        std::fs::write(&outside, b"secret").unwrap();
+        let root = std::fs::canonicalize(&asset_dir).unwrap();
+
+        assert!(validate_external_uri(&root, "mesh%20data.bin").is_ok());
+        assert!(validate_external_uri(&root, "data:application/octet-stream;base64,AA==").is_ok());
+        assert!(validate_external_uri(&root, "../secret.bin").is_err());
+        assert!(validate_external_uri(&root, "%2e%2e/secret.bin").is_err());
+        assert!(validate_external_uri(&root, &format!("file:{}", outside.display())).is_err());
+
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn gltf_import_rejects_traversal_before_opening_resource() {
+        let parent = test_asset_dir();
+        let asset_dir = parent.join("model");
+        std::fs::create_dir_all(&asset_dir).unwrap();
+        let model_path = asset_dir.join("attack.gltf");
+        std::fs::write(
+            &model_path,
+            r#"{
+                "asset": {"version": "2.0"},
+                "buffers": [{"uri": "../secret-that-does-not-exist.bin", "byteLength": 4}]
+            }"#,
+        )
+        .unwrap();
+
+        let err = import_gltf_safely_with_root(&model_path, &asset_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsafe buffer URI"), "unexpected error: {err}");
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn project_assets_may_reference_other_files_inside_the_project() {
+        let parent = test_asset_dir();
+        let model_dir = parent.join("assets/models");
+        let shared_dir = parent.join("assets/shared");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::write(parent.join("project.fproj"), "{}").unwrap();
+        std::fs::write(shared_dir.join("mesh.bin"), [0u8; 4]).unwrap();
+        let model_path = model_dir.join("model.gltf");
+        std::fs::write(
+            &model_path,
+            r#"{
+                "asset": {"version": "2.0"},
+                "buffers": [{"uri": "../shared/mesh.bin", "byteLength": 4}]
+            }"#,
+        )
+        .unwrap();
+
+        let (doc, buffers, images) = import_gltf_safely_with_root(&model_path, &parent).unwrap();
+        assert_eq!(doc.buffers().count(), 1);
+        assert_eq!(&*buffers[0], &[0u8; 4]);
+        assert!(images.is_empty());
+
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_gltf_resource_symlink_cannot_escape_asset_directory() {
+        use std::os::unix::fs::symlink;
+
+        let parent = test_asset_dir();
+        let asset_dir = parent.join("model");
+        std::fs::create_dir_all(&asset_dir).unwrap();
+        let outside = parent.join("secret.bin");
+        std::fs::write(&outside, b"secret").unwrap();
+        symlink(&outside, asset_dir.join("linked.bin")).unwrap();
+        let root = std::fs::canonicalize(&asset_dir).unwrap();
+
+        assert!(validate_external_uri(&root, "linked.bin").is_err());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
 }

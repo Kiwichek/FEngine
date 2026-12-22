@@ -13,3 +13,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }
+libc = "0.2"
+image = { workspace = true }
+urlencoding = "2.1"
+base64 = "0.13"

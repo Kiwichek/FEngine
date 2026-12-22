@@ -138,7 +138,15 @@ pub struct BoneTransform {
 
 impl BoneTransform {
     pub fn model_matrix(&self) -> Mat4 {
-        Mat4::from_scale_rotation_translation(self.half_extents * 2.0, self.rotation, self.position)
+        if !self.half_extents.is_finite() {
+            return Mat4::IDENTITY;
+        }
+        let size = self.half_extents.abs().min(Vec3::splat(1.0e6)) * 2.0;
+        Mat4::from_scale_rotation_translation(
+            size,
+            normalize_quat_or_identity(self.rotation),
+            bounded_world_position(self.position),
+        )
     }
 }
 
@@ -193,23 +201,65 @@ impl HumanoidRig {
         let mut weighted_pos = Vec3::ZERO;
         let mut weighted_vel = Vec3::ZERO;
         let mut mass_sum = 0.0f32;
+        let mut robust_pos = [0.0f64; 3];
+        let mut robust_vel = [0.0f64; 3];
+        let mut robust_mass = 0.0f64;
 
         for &bone in &BoneId::ALL {
             if let Some(rb) = bodies.get(self.body(bone)) {
-                let m = rb.mass().max(0.01);
+                let raw_mass = rb.mass();
+                let raw_pos = rb.position().translation.vector;
+                let raw_vel = rb.linvel();
+                if !raw_mass.is_finite() || raw_mass < 0.0
+                    || !raw_pos.x.is_finite() || !raw_pos.y.is_finite() || !raw_pos.z.is_finite()
+                    || !raw_vel.x.is_finite() || !raw_vel.y.is_finite() || !raw_vel.z.is_finite()
+                {
+                    continue;
+                }
+                let m = raw_mass.max(0.01);
                 let p = na_vec_to_glam(rb.position().translation.vector);
                 let v = na_vec_to_glam(*rb.linvel());
                 weighted_pos += p * m;
                 weighted_vel += v * m;
                 mass_sum += m;
+
+                let robust_m = f64::from(m);
+                robust_mass += robust_m;
+                for axis in 0..3 {
+                    robust_pos[axis] += f64::from(p[axis]) * robust_m;
+                    robust_vel[axis] += f64::from(v[axis]) * robust_m;
+                }
             }
         }
 
-        if mass_sum > 0.0 {
-            (weighted_pos / mass_sum, weighted_vel / mass_sum)
-        } else {
-            (Vec3::ZERO, Vec3::ZERO)
+        if mass_sum.is_finite() && mass_sum > 0.0
+            && weighted_pos.is_finite() && weighted_vel.is_finite()
+        {
+            return (weighted_pos / mass_sum, weighted_vel / mass_sum);
         }
+
+        if !robust_mass.is_finite() || robust_mass <= 0.0 {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let bounded_component = |value: f64| {
+            if value.is_finite() {
+                value.clamp(-1.0e6, 1.0e6) as f32
+            } else {
+                0.0
+            }
+        };
+        (
+            Vec3::new(
+                bounded_component(robust_pos[0] / robust_mass),
+                bounded_component(robust_pos[1] / robust_mass),
+                bounded_component(robust_pos[2] / robust_mass),
+            ),
+            Vec3::new(
+                bounded_component(robust_vel[0] / robust_mass),
+                bounded_component(robust_vel[1] / robust_mass),
+                bounded_component(robust_vel[2] / robust_mass),
+            ),
+        )
     }
 
     /// Exports world transforms for all 16 bones (for rendering or skinning).
@@ -224,15 +274,29 @@ impl HumanoidRig {
 
         for &bone in &BoneId::ALL {
             let idx = bone as usize;
+            out[idx].bone = bone;
             let spec = self.specs[idx];
+            let half_extents = if spec.half_extents.is_finite() {
+                spec.half_extents.abs().clamp(Vec3::splat(0.001), Vec3::splat(1.0e6))
+            } else {
+                Vec3::splat(0.1)
+            };
+            let color = spec.color.map(|channel| {
+                if channel.is_finite() { channel } else { 0.8 }
+            });
             if let Some(rb) = bodies.get(self.bodies[idx]) {
                 let iso = rb.position();
+                let position = na_vec_to_glam(iso.translation.vector);
+                let rotation = na_rot_to_glam(*rb.rotation());
+                if !position.is_finite() || !rotation.is_finite() {
+                    continue;
+                }
                 out[idx] = BoneTransform {
                     bone,
-                    position: na_vec_to_glam(iso.translation.vector),
-                    rotation: na_rot_to_glam(*rb.rotation()),
-                    half_extents: spec.half_extents,
-                    color: spec.color,
+                    position,
+                    rotation,
+                    half_extents,
+                    color,
                 };
             }
         }
@@ -249,38 +313,83 @@ impl HumanoidRig {
         multibody_joints: &mut MultibodyJointSet,
     ) {
         for j in &self.joints {
-            impulse_joints.remove(j.handle, true);
+            if impulse_joints.get(j.handle).is_some() {
+                impulse_joints.remove(j.handle, true);
+            }
         }
         for &rb in &self.bodies {
-            bodies.remove(rb, islands, colliders, impulse_joints, multibody_joints, true);
+            if bodies.get(rb).is_some() {
+                bodies.remove(rb, islands, colliders, impulse_joints, multibody_joints, true);
+            }
         }
     }
 }
 
 pub fn glam_to_na_vec(v: Vec3) -> Vector<Real> {
+    let v = if v.is_finite() { v } else { Vec3::ZERO };
     vector![v.x, v.y, v.z]
 }
 
 pub fn na_vec_to_glam(v: Vector<Real>) -> Vec3 {
-    Vec3::new(v.x, v.y, v.z)
+    let v = Vec3::new(v.x, v.y, v.z);
+    if v.is_finite() { v } else { Vec3::ZERO }
 }
 
 pub fn na_point_to_glam(p: Point<Real>) -> Vec3 {
-    Vec3::new(p.x, p.y, p.z)
+    let p = Vec3::new(p.x, p.y, p.z);
+    if p.is_finite() { p } else { Vec3::ZERO }
 }
 
 pub fn glam_to_na_rot(q: Quat) -> Rotation<Real> {
-    let q = q.normalize();
+    let q = normalize_quat_or_identity(q);
     Rotation::from_quaternion(na::Quaternion::new(q.w, q.x, q.y, q.z))
 }
 
 pub fn na_rot_to_glam(r: Rotation<Real>) -> Quat {
     let q = r.into_inner();
-    Quat::from_xyzw(q.i, q.j, q.k, q.w).normalize()
+    normalize_quat_or_identity(Quat::from_xyzw(q.i, q.j, q.k, q.w))
 }
 
 pub fn glam_to_iso(pos: Vec3, rot: Quat) -> Isometry<Real> {
+    let pos = bounded_world_position(pos);
     Isometry::from_parts(na::Translation3::new(pos.x, pos.y, pos.z), glam_to_na_rot(rot))
+}
+
+fn bounded_world_position(pos: Vec3) -> Vec3 {
+    if !pos.is_finite() {
+        return Vec3::ZERO;
+    }
+    let scale = pos.abs().max_element();
+    if scale > 1.0e6 {
+        pos * (1.0e6 / scale)
+    } else {
+        pos
+    }
+}
+
+fn normalize_quat_or_identity(q: Quat) -> Quat {
+    if !q.is_finite() {
+        return Quat::IDENTITY;
+    }
+    let length_squared = q.length_squared();
+    if length_squared.is_finite() && length_squared > f32::MIN_POSITIVE {
+        return q.normalize();
+    }
+    let scale = q
+        .to_array()
+        .into_iter()
+        .map(f32::abs)
+        .fold(0.0f32, f32::max);
+    if scale <= f32::MIN_POSITIVE {
+        return Quat::IDENTITY;
+    }
+    let scaled = q / scale;
+    let length = scaled.length();
+    if length.is_finite() && length > f32::MIN_POSITIVE {
+        scaled / length
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 /// Spawns a 1.78m tall 16-bone / 15-joint anatomical humanoid at `feet_origin` facing `+Z` rotated by `yaw_rad`.
@@ -291,6 +400,12 @@ pub fn spawn_humanoid_rig(
     colliders: &mut ColliderSet,
     joints: &mut ImpulseJointSet,
 ) -> HumanoidRig {
+    let feet_origin = bounded_world_position(feet_origin);
+    let yaw_rad = if yaw_rad.is_finite() {
+        yaw_rad.rem_euclid(std::f32::consts::TAU)
+    } else {
+        0.0
+    };
     let yaw_rot = Quat::from_rotation_y(yaw_rad);
     let to_world = |local_pos: Vec3| -> Vec3 { feet_origin + yaw_rot * local_pos };
 

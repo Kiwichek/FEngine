@@ -1,12 +1,15 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egui::{Color32, RichText};
+use fengine_scene::{MeshKind, SceneSnapshot};
 use fengine_vfs::project::{FEngineProject, PROJECT_FILE_NAME};
+
+use crate::path_safety;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportTarget {
@@ -66,7 +69,7 @@ pub fn show_export_dialog(
     // JSON snapshot of the scene currently open in the editor (including
     // unsaved changes). When provided it always wins over the scene file
     // on disk, so exporting right after editing ships what you see.
-    live_scene_json: Option<&str>,
+    live_scene_json: Option<Result<&str, &str>>,
 ) {
     if !state.open {
         return;
@@ -174,7 +177,9 @@ pub fn show_export_dialog(
                     let bundle_id = state.bundle_id.clone();
                     let proj_name = project_name.to_string();
                     let proj_root = project_root.to_path_buf();
-                    let live_scene = live_scene_json.map(str::to_string);
+                    let live_scene = live_scene_json.map(|result| {
+                        result.map(str::to_string).map_err(str::to_string)
+                    });
                     let ctx_clone = ctx.clone();
 
                     std::thread::spawn(move || {
@@ -185,7 +190,9 @@ pub fn show_export_dialog(
                                 release_build,
                                 &proj_name,
                                 &proj_root,
-                                live_scene.as_deref(),
+                                live_scene.as_ref().map(|result| {
+                                    result.as_ref().map(String::as_str).map_err(String::as_str)
+                                }),
                                 &ctx_clone,
                             ),
                             ExportTarget::AndroidApk => run_export_android_bg(
@@ -195,7 +202,9 @@ pub fn show_export_dialog(
                                 release_build,
                                 &proj_name,
                                 &proj_root,
-                                live_scene.as_deref(),
+                                live_scene.as_ref().map(|result| {
+                                    result.as_ref().map(String::as_str).map_err(String::as_str)
+                                }),
                                 &ctx_clone,
                             ),
                             ExportTarget::IosIphone => run_export_ios_bg(
@@ -204,7 +213,9 @@ pub fn show_export_dialog(
                                 &bundle_id,
                                 &proj_name,
                                 &proj_root,
-                                live_scene.as_deref(),
+                                live_scene.as_ref().map(|result| {
+                                    result.as_ref().map(String::as_str).map_err(String::as_str)
+                                }),
                             ),
                         };
 
@@ -240,7 +251,7 @@ pub fn show_export_dialog(
                         if ui.button("📂 Open Folder").clicked() {
                             #[cfg(windows)]
                             {
-                                let _ = Command::new("explorer").arg(dir).spawn();
+                                let _ = Command::new(explorer_exe()).arg(dir).spawn();
                             }
                         }
                     }
@@ -553,7 +564,7 @@ fn download_mingw(
         .replace("__DEST_PS__", &ps_single_quote(&dest.to_string_lossy()));
     let script_path = cache_root.join("download_mingw.ps1");
     write_text_file(&script_path, &script)?;
-    let mut cmd = Command::new("powershell");
+    let mut cmd = Command::new(powershell_exe());
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script_path);
     run_command_streaming(cmd, worker, ctx).map_err(|e| {
         format!(
@@ -684,6 +695,35 @@ fn configure_hidden_command(cmd: &mut Command) {
     }
 }
 
+#[cfg(windows)]
+fn powershell_exe() -> PathBuf {
+    if let Some(system_root) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+        let system_exe = PathBuf::from(system_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if system_exe.is_file() {
+            return system_exe;
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+#[cfg(not(windows))]
+fn powershell_exe() -> PathBuf {
+    PathBuf::from("powershell")
+}
+
+#[cfg(windows)]
+fn explorer_exe() -> PathBuf {
+    std::env::var_os("WINDIR")
+        .or_else(|| std::env::var_os("SystemRoot"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe")
+}
+
 fn run_command_streaming(
     mut cmd: Command,
     worker: &Arc<Mutex<ExportWorkerState>>,
@@ -783,13 +823,22 @@ fn sanitize_file_name(name: &str) -> String {
     if out.is_empty() {
         "FEngineGame".to_string()
     } else {
-        out
+        if crate::path_safety::safe_file_name_component(&out) {
+            out
+        } else {
+            // Windows device names such as CON and NUL remain reserved even
+            // with extensions. Prefix all such edge cases with a stable name.
+            format!("FEngine_{out}")
+        }
     }
 }
 
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if !(ch == '\t' || ch == '\n' || ch == '\r' || (' '..='\u{d7ff}').contains(&ch) || ('\u{e000}'..='\u{fffd}').contains(&ch) || ('\u{10000}'..='\u{10ffff}').contains(&ch)) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -869,27 +918,25 @@ fn validate_bundle_id(raw: &str) -> (String, Option<String>) {
 /// and `..` traversal (manifests are user files; exports must never
 /// write outside the destination folder).
 fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
-    let rel_path = Path::new(rel);
-    for comp in rel_path.components() {
-        match comp {
-            Component::Normal(_) => {}
-            _ => return None,
-        }
-    }
-    if rel_path.as_os_str().is_empty() {
-        return None;
-    }
-    Some(base.join(rel_path))
+    path_safety::safe_join(base, rel)
 }
 
 fn remove_dir_if_exists(path: &Path) -> Result<(), String> {
-    if path.exists() {
-        if !path.is_absolute() {
-            return Err(format!(
-                "Refusing to delete non-absolute path {}",
-                path.display()
-            ));
+    if !path.is_absolute() {
+        return Err(format!(
+            "Refusing to delete non-absolute path {}",
+            path.display()
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            #[cfg(windows)]
+            let result = std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path));
+            #[cfg(not(windows))]
+            let result = std::fs::remove_file(path);
+            result.map_err(|e| format!("Could not remove symlink at {}: {e}", path.display()))?;
         }
+        Ok(metadata) if metadata.is_dir() => {
         std::fs::remove_dir_all(path).map_err(|e| {
             format!(
                 "Could not clear previous export at {}: {e}. \
@@ -897,6 +944,12 @@ fn remove_dir_if_exists(path: &Path) -> Result<(), String> {
                 path.display()
             )
         })?;
+        }
+        Ok(_) => {
+            return Err(format!("Refusing to remove non-directory export path {}", path.display()));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not inspect {}: {error}", path.display())),
     }
     Ok(())
 }
@@ -906,22 +959,65 @@ fn write_text_file(path: &Path, content: &str) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
     }
-    std::fs::write(path, content)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    use std::io::Write;
+    file.write_all(content.as_bytes())
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
     let mut count = 0usize;
-    std::fs::create_dir_all(dst)?;
+    match std::fs::symlink_metadata(dst) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsafe export directory {}", dst.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(dst)?,
+        Err(error) => return Err(error),
+    }
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
         let dst_path = dst.join(entry.file_name());
         if ty.is_dir() {
             count += copy_dir_recursive(&entry.path(), &dst_path)?;
-        } else {
+        } else if ty.is_file() {
+            match std::fs::symlink_metadata(&dst_path) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unsafe export file {}", dst_path.display()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
             std::fs::copy(entry.path(), dst_path)?;
             count += 1;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("refusing to export symlink or special file {}", entry.path().display()),
+            ));
         }
     }
     Ok(count)
@@ -950,6 +1046,70 @@ fn collect_rel_files(root: &Path) -> Vec<String> {
 
 const ENTRY_SCRIPT_STUB: &str = "-- main.luau (generated by FEngine export: no entry script was found in the project)\n\nfunction on_init()\nend\n\nfunction on_update(dt: number)\nend\n";
 
+fn project_relative_model_path(project_root: &Path, model_path: &str) -> Result<String, String> {
+    let canonical_root = path_safety::canonical_project_root(project_root)
+        .ok_or_else(|| format!("unsafe project root {}", project_root.display()))?;
+    let input = Path::new(model_path);
+    let candidate = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        let rel = path_safety::relative_path(model_path)
+            .ok_or_else(|| format!("unsafe glTF path in scene: '{model_path}'"))?;
+        canonical_root.join(rel)
+    };
+    let canonical_model = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("resolve glTF model {}: {e}", candidate.display()))?;
+    if !canonical_model.starts_with(&canonical_root) || !canonical_model.is_file() {
+        return Err(format!(
+            "glTF model must be a regular file inside project root: {}",
+            candidate.display()
+        ));
+    }
+    let relative = canonical_model
+        .strip_prefix(&canonical_root)
+        .map_err(|_| format!("glTF model is outside project root: {}", candidate.display()))?;
+    let normalized = relative.to_string_lossy().replace('\\', "/");
+    if path_safety::relative_path(&normalized).is_none() {
+        return Err(format!("unsafe glTF model path: '{normalized}'"));
+    }
+    Ok(normalized)
+}
+
+fn normalize_export_scene(
+    json: &str,
+    project_root: &Path,
+    assets_dir: &str,
+) -> Result<(String, Vec<String>), String> {
+    let mut snapshot: SceneSnapshot = crate::scene_io::parse_scene_json(json)
+        .map_err(|e| format!("invalid scene for export: {e}"))?;
+    let assets_rel = path_safety::relative_path(assets_dir)
+        .ok_or_else(|| format!("unsafe assets directory in project manifest: '{assets_dir}'"))?;
+    let mut model_paths = Vec::new();
+    for (_, node) in snapshot.nodes.iter_mut() {
+        let Some(renderer) = node.mesh_renderer.as_mut() else {
+            continue;
+        };
+        let MeshKind::Gltf { path, .. } = &mut renderer.mesh else {
+            continue;
+        };
+        let relative = project_relative_model_path(project_root, path)?;
+        let relative_path = path_safety::relative_path(&relative)
+            .ok_or_else(|| format!("unsafe normalized glTF path: '{relative}'"))?;
+        if !relative_path.starts_with(&assets_rel) {
+            return Err(format!(
+                "glTF model '{relative}' must be under the project's assets directory '{assets_dir}'"
+            ));
+        }
+        *path = relative.clone();
+        model_paths.push(relative);
+    }
+    model_paths.sort();
+    model_paths.dedup();
+    let json = serde_json::to_string_pretty(&snapshot)
+        .map_err(|e| format!("serialize normalized export scene: {e}"))?;
+    Ok((json, model_paths))
+}
+
 /// Copies the playable project content (manifest + scenes/assets/scripts)
 /// from `src_root` into `dst_root`, then overlays the editor's live scene
 /// when available. Returns the manifest that describes the export.
@@ -959,19 +1119,47 @@ fn copy_project_content(
     src_root: &Path,
     dst_root: &Path,
     project_name: &str,
-    live_scene_json: Option<&str>,
+    live_scene_json: Option<Result<&str, &str>>,
     worker: &Arc<Mutex<ExportWorkerState>>,
 ) -> Result<FEngineProject, String> {
+    path_safety::canonical_project_root(src_root)
+        .ok_or_else(|| format!("Unsafe or missing project root: {}", src_root.display()))?;
     std::fs::create_dir_all(dst_root)
         .map_err(|e| format!("create_dir_all {}: {e}", dst_root.display()))?;
+    path_safety::canonical_project_root(dst_root)
+        .ok_or_else(|| format!("Unsafe or missing export root: {}", dst_root.display()))?;
 
-    let src_manifest_path = src_root.join(PROJECT_FILE_NAME);
-    let has_manifest = src_manifest_path.exists();
+    let src_manifest_path = safe_join(src_root, PROJECT_FILE_NAME)
+        .ok_or_else(|| format!("Unsafe or symlinked project manifest in {}", src_root.display()))?;
+    let has_manifest = match std::fs::symlink_metadata(&src_manifest_path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => true,
+        Ok(_) => return Err(format!("Project manifest is not a regular file: {}", src_manifest_path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("inspect project manifest {}: {error}", src_manifest_path.display())),
+    };
     let manifest = if has_manifest {
-        FEngineProject::load(&src_manifest_path)
-            .map_err(|e| format!("read {}: {e}", src_manifest_path.display()))?
+        let (_, text) = path_safety::read_project_regular_file(src_root, &src_manifest_path)
+            .map_err(|e| format!("read {}: {e}", src_manifest_path.display()))?;
+        let manifest: FEngineProject = serde_json::from_str(&text)
+            .map_err(|e| format!("parse {}: {e}", src_manifest_path.display()))?;
+        for (field, value) in [
+            ("default scene", manifest.default_scene.as_str()),
+            ("entry script", manifest.entry_script.as_str()),
+            ("assets directory", manifest.assets_dir.as_str()),
+        ] {
+            if path_safety::relative_path(value).is_none() {
+                return Err(format!("Unsafe {field} path in project manifest: '{value}'"));
+            }
+        }
+        manifest
     } else {
         FEngineProject::new(project_name)
+    };
+
+    let live_scene_json = match live_scene_json {
+        Some(Ok(json)) => Some(json),
+        Some(Err(error)) => return Err(format!("Could not serialize the current scene: {error}")),
+        None => None,
     };
 
     if !has_manifest && live_scene_json.is_none() {
@@ -983,25 +1171,54 @@ fn copy_project_content(
         ));
     }
 
+    for (field, value) in [
+        ("default scene", manifest.default_scene.as_str()),
+        ("entry script", manifest.entry_script.as_str()),
+        ("assets directory", manifest.assets_dir.as_str()),
+    ] {
+        if path_safety::relative_path(value).is_none() {
+            return Err(format!("Unsafe {field} path in project manifest: '{value}'"));
+        }
+    }
+
+    let source_scene = if let Some(json) = live_scene_json {
+        Some(json.to_string())
+    } else {
+        let source_scene_path = safe_join(src_root, &manifest.default_scene)
+            .ok_or_else(|| format!("Unsafe default scene path in manifest: '{}'", manifest.default_scene))?;
+        if source_scene_path.is_file() {
+            let snapshot = crate::scene_io::load_scene(&source_scene_path)
+                .map_err(|error| format!("read scene {}: {error}", source_scene_path.display()))?;
+            Some(serde_json::to_string_pretty(&snapshot)
+                .map_err(|error| format!("serialize scene {}: {error}", source_scene_path.display()))?)
+        } else {
+            None
+        }
+    };
+    let normalized_scene = source_scene
+        .as_deref()
+        .map(|json| normalize_export_scene(json, src_root, &manifest.assets_dir))
+        .transpose()?;
+
     // Directories to bundle: derived from the manifest (scene dir,
     // script dir, assets dir) plus the conventional layout, de-duplicated.
     let mut dirs: Vec<String> = Vec::new();
     let mut push_dir = |rel: &str| {
-        let rel = rel.replace('\\', "/");
-        let rel = rel.trim_matches('/');
-        if !rel.is_empty()
-            && !rel.split('/').any(|c| c.is_empty() || c == "." || c == "..")
-            && !dirs.iter().any(|d| d == rel)
-        {
-            dirs.push(rel.to_string());
+        if let Some(path) = path_safety::relative_path(rel) {
+            let rel = path.to_string_lossy().replace('\\', "/");
+            if !dirs.iter().any(|d| d == &rel) {
+                dirs.push(rel);
+            }
         }
     };
     for p in [
-        Path::new(&manifest.default_scene)
+        path_safety::relative_path(&manifest.default_scene)
+            .expect("manifest paths validated")
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        Path::new(&manifest.entry_script)
+        path_safety::relative_path(&manifest.entry_script)
+            .expect("manifest paths validated")
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
@@ -1009,39 +1226,81 @@ fn copy_project_content(
         push_dir(&p);
     }
     push_dir(&manifest.assets_dir.clone());
+    for model_path in normalized_scene
+        .as_ref()
+        .into_iter()
+        .flat_map(|(_, paths)| paths)
+    {
+        let model = path_safety::relative_path(model_path)
+            .ok_or_else(|| format!("Unsafe glTF model path: '{model_path}'"))?;
+        let src_model = safe_join(src_root, model_path)
+            .ok_or_else(|| format!("Unsafe or symlinked glTF model path: '{model_path}'"))?;
+        if !src_model.is_file() {
+            return Err(format!("glTF model is missing: {}", src_model.display()));
+        }
+        if let Some(model_dir) = model.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            push_dir(&model_dir.to_string_lossy());
+        }
+    }
     for legacy in ["scenes", "assets", "scripts"] {
         push_dir(legacy);
     }
 
     let mut copied = 0usize;
     for rel in &dirs {
-        let src_sub = src_root.join(rel);
+        let src_sub = safe_join(src_root, rel)
+            .ok_or_else(|| format!("Unsafe or symlinked source path in project manifest: '{rel}'"))?;
         if src_sub.is_dir() {
-            // Destination must stay inside dst_root.
             let dst_sub = safe_join(dst_root, rel)
-                .ok_or_else(|| format!("Unsafe path in project manifest: '{rel}'"))?;
+                .ok_or_else(|| format!("Unsafe or symlinked destination path in project manifest: '{rel}'"))?;
             copied += copy_dir_recursive(&src_sub, &dst_sub)
                 .map_err(|e| format!("copy {rel}/: {e}"))?;
         }
     }
 
+    // A model at the project root has no directory that can be copied by the
+    // directory pass. Copy every referenced model explicitly as well; this is
+    // also a final check that the normalized scene cannot point outside the
+    // source project or through a symlink.
+    if let Some((_, model_paths)) = &normalized_scene {
+        for model_path in model_paths {
+            let src_model = safe_join(src_root, model_path)
+                .ok_or_else(|| format!("Unsafe or symlinked glTF model path: '{model_path}'"))?;
+            if !src_model.is_file() {
+                return Err(format!("glTF model is missing: {}", src_model.display()));
+            }
+            let dst_model = safe_join(dst_root, model_path)
+                .ok_or_else(|| format!("Unsafe destination glTF model path: '{model_path}'"))?;
+            if let Some(parent) = dst_model.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+            }
+            if !dst_model.exists() {
+                std::fs::copy(&src_model, &dst_model)
+                    .map_err(|e| format!("copy glTF model {}: {e}", src_model.display()))?;
+                copied += 1;
+            }
+        }
+    }
+
     // Always (re)write the manifest in the export so the bundled game
     // describes exactly what was copied.
-    manifest
-        .save(&dst_root.join(PROJECT_FILE_NAME))
-        .map_err(|e| format!("write {}: {e}", dst_root.join(PROJECT_FILE_NAME).display()))?;
+    let manifest_dst = safe_join(dst_root, PROJECT_FILE_NAME)
+        .ok_or_else(|| "Unsafe or symlinked destination manifest".to_string())?;
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("serialize export manifest: {e}"))?;
+    write_text_file(&manifest_dst, &manifest_json)?;
 
     // The editor's current scene (with unsaved edits) wins over disk.
     let scene_rel = manifest.default_scene.clone();
     let scene_dst = safe_join(dst_root, &scene_rel)
         .ok_or_else(|| format!("Unsafe default scene path in manifest: '{scene_rel}'"))?;
-    if let Some(json) = live_scene_json {
+    if let Some((json, _)) = normalized_scene {
         if let Some(parent) = scene_dst.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
         }
-        std::fs::write(&scene_dst, json)
-            .map_err(|e| format!("write live scene {}: {e}", scene_dst.display()))?;
+        write_text_file(&scene_dst, &json)?;
         push_worker_log(
             worker,
             None,
@@ -1060,18 +1319,19 @@ fn copy_project_content(
     // Make sure the entry script exists so the player does not log a
     // missing script on every start.
     let script_rel = manifest.entry_script.clone();
-    if let Some(script_dst) = safe_join(dst_root, &script_rel) {
-        if !script_dst.exists() {
-            if let Some(parent) = script_dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&script_dst, ENTRY_SCRIPT_STUB);
-            push_worker_log(
-                worker,
-                None,
-                format!("No entry script found; wrote a stub at {script_rel}."),
-            );
+    let script_dst = safe_join(dst_root, &script_rel)
+        .ok_or_else(|| format!("Unsafe or symlinked entry script path: '{script_rel}'"))?;
+    if !script_dst.exists() {
+        if let Some(parent) = script_dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
         }
+        write_text_file(&script_dst, ENTRY_SCRIPT_STUB)?;
+        push_worker_log(
+            worker,
+            None,
+            format!("No entry script found; wrote a stub at {script_rel}."),
+        );
     }
 
     push_worker_log(
@@ -1080,6 +1340,16 @@ fn copy_project_content(
         format!("Bundled {copied} project files into {}", dst_root.display()),
     );
     Ok(manifest)
+}
+
+fn export_subdir(output_dir: &Path, platform: &str, file_name: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("create export folder {}: {e}", output_dir.display()))?;
+    path_safety::canonical_project_root(output_dir)
+        .ok_or_else(|| format!("Unsafe or missing export folder: {}", output_dir.display()))?;
+    let rel = format!("{platform}/{file_name}");
+    safe_join(output_dir, &rel)
+        .ok_or_else(|| format!("Export path contains a symlink or unsafe component: {}", rel))
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,7 +1456,7 @@ fn run_export_windows_bg(
     release_build: bool,
     project_name: &str,
     project_root: &Path,
-    live_scene_json: Option<&str>,
+    live_scene_json: Option<Result<&str, &str>>,
     ctx: &egui::Context,
 ) -> Result<PathBuf, String> {
     let ws_root = find_workspace_root().ok_or_else(|| {
@@ -1195,7 +1465,7 @@ fn run_export_windows_bg(
             .to_string()
     })?;
     let file_name = sanitize_file_name(project_name);
-    let out_dir = output_dir.join("windows").join(&file_name);
+    let out_dir = export_subdir(output_dir, "windows", &file_name)?;
 
     let cargo = resolve_cargo(&ws_root);
     push_worker_log(
@@ -1645,7 +1915,7 @@ fn run_export_android_bg(
     release_build: bool,
     project_name: &str,
     project_root: &Path,
-    live_scene_json: Option<&str>,
+    live_scene_json: Option<Result<&str, &str>>,
     ctx: &egui::Context,
 ) -> Result<PathBuf, String> {
     let ws_root = find_workspace_root().ok_or_else(|| {
@@ -1659,7 +1929,7 @@ fn run_export_android_bg(
     }
     let file_name = sanitize_file_name(project_name);
     let label = xml_escape(project_name);
-    let android_dir = output_dir.join("android").join(&file_name);
+    let android_dir = export_subdir(output_dir, "android", &file_name)?;
     let app_dir = android_dir.join("app");
     let main_dir = app_dir.join("src").join("main");
     let assets_dir = main_dir.join("assets");
@@ -1830,7 +2100,7 @@ android.nonTransitiveRClass=true
     );
 
     let script = android_dir.join("build_apk.ps1");
-    let mut cmd = Command::new("powershell");
+    let mut cmd = Command::new(powershell_exe());
     cmd.current_dir(&ws_root);
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
     cmd.arg(&script);
@@ -1876,7 +2146,7 @@ fn run_export_ios_bg(
     bundle_id_raw: &str,
     project_name: &str,
     project_root: &Path,
-    live_scene_json: Option<&str>,
+    live_scene_json: Option<Result<&str, &str>>,
 ) -> Result<PathBuf, String> {
     let ws_root = find_workspace_root().ok_or_else(|| {
         "Could not find the FEngine workspace root (folder with Cargo.toml + crates/fengine-player).".to_string()
@@ -1887,7 +2157,7 @@ fn run_export_ios_bg(
     }
     let file_name = sanitize_file_name(project_name);
     let label = xml_escape(project_name);
-    let ios_dir = output_dir.join("ios").join(&file_name);
+    let ios_dir = export_subdir(output_dir, "ios", &file_name)?;
     let res_dir = ios_dir.join("Resources");
     let src_dir = ios_dir.join("Sources");
 
@@ -2076,9 +2346,11 @@ mod tests {
 
         let tmp = std::env::temp_dir().join("fengine_export_unit_test");
         let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
         let worker = Arc::new(Mutex::new(ExportWorkerState::default()));
         // No project.fproj in src + a live editor scene => synthesized bundle.
-        let manifest = copy_project_content(&tmp, &tmp.join("out"), "TestSandbox", Some("{}"), &worker).unwrap();
+        let scene_json = crate::scene_io::serialize_scene(&fengine_scene::SceneWorld::new()).unwrap();
+        let manifest = copy_project_content(&tmp, &tmp.join("out"), "TestSandbox", Some(Ok(&scene_json)), &worker).unwrap();
         assert!(tmp.join("out").join(PROJECT_FILE_NAME).exists());
         assert!(tmp.join("out").join(&manifest.default_scene).exists());
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2095,6 +2367,7 @@ mod tests {
         assert_eq!(sanitize_file_name("a/b\\c:d*e?f"), "a_b_c_d_e_f");
         assert_eq!(sanitize_file_name("   "), "FEngineGame");
         assert_eq!(sanitize_file_name("Игра 2"), "Игра_2");
+        assert_eq!(sanitize_file_name("CON"), "FEngine_CON");
     }
 
     #[test]
@@ -2120,11 +2393,137 @@ mod tests {
 
     #[test]
     fn test_safe_join_rejects_traversal() {
-        let base = Path::new("/tmp/game");
-        assert!(safe_join(base, "scenes/main.json").is_some());
-        assert!(safe_join(base, "../escape").is_none());
-        assert!(safe_join(base, "/abs").is_none());
-        assert!(safe_join(base, "").is_none());
+        let base = std::env::temp_dir().join(format!("fengine-export-safe-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(safe_join(&base, "scenes/main.json").is_some());
+        assert!(safe_join(&base, "../escape").is_none());
+        assert!(safe_join(&base, "/abs").is_none());
+        assert!(safe_join(&base, "").is_none());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn export_rejects_unsafe_manifest_fields_before_copying() {
+        let tmp = std::env::temp_dir().join(format!("fengine-export-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let json = serde_json::json!({
+            "name": "Unsafe",
+            "engine_version": "0.1.0",
+            "default_scene": "scenes/main.fscene.json",
+            "entry_script": "../outside.luau",
+            "assets_dir": "assets"
+        });
+        std::fs::write(tmp.join(PROJECT_FILE_NAME), json.to_string()).unwrap();
+        let worker = Arc::new(Mutex::new(ExportWorkerState::default()));
+        let result = copy_project_content(&tmp, &tmp.join("out"), "Unsafe", Some(Ok("{}")), &worker);
+        assert!(result.is_err());
+        assert!(!tmp.join("outside.luau").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn export_rejects_live_scene_serialization_failure() {
+        let tmp = std::env::temp_dir().join(format!("fengine-export-serialization-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let worker = Arc::new(Mutex::new(ExportWorkerState::default()));
+        let result = copy_project_content(&tmp, &tmp.join("out"), "Test", Some(Err("bad snapshot")), &worker);
+        assert!(result.unwrap_err().contains("bad snapshot"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn copy_rejects_symlinked_project_content() {
+        let tmp = std::env::temp_dir().join(format!("fengine-export-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(src.join("scenes")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.json"), "secret").unwrap();
+        let manifest = FEngineProject::new("Test");
+        manifest.save(&src.join(PROJECT_FILE_NAME)).unwrap();
+        std::fs::remove_dir(src.join("scenes")).unwrap();
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, src.join("scenes")).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, src.join("scenes")).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+
+        if linked {
+            let worker = Arc::new(Mutex::new(ExportWorkerState::default()));
+            let scene_json = crate::scene_io::serialize_scene(&fengine_scene::SceneWorld::new()).unwrap();
+            let result = copy_project_content(&src, &tmp.join("out"), "Test", Some(Ok(&scene_json)), &worker);
+            assert!(result.is_err());
+            assert!(!tmp.join("out").join("scenes/secret.json").exists());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn export_rewrites_absolute_gltf_paths_to_project_relative_forward_slashes() {
+        let tmp = std::env::temp_dir().join(format!("fengine-export-gltf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("project");
+        let model = root.join("assets").join("models").join("ship.gltf");
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&model, "{}\n").unwrap();
+
+        let mut world = fengine_scene::SceneWorld::new();
+        let id = world.spawn_node("ship", None);
+        world.nodes[id].mesh_renderer = Some(fengine_scene::MeshRendererComponent {
+            mesh: MeshKind::Gltf {
+                path: model.to_string_lossy().into_owned(),
+                mesh_index: 0,
+            },
+            material: fengine_scene::MaterialData::default(),
+        });
+        let source_json = crate::scene_io::serialize_scene(&world).unwrap();
+        let (export_json, models) = normalize_export_scene(&source_json, &root, "assets").unwrap();
+        assert_eq!(models, vec!["assets/models/ship.gltf"]);
+        assert!(!export_json.contains("\\\\"));
+        assert!(export_json.contains("assets/models/ship.gltf"));
+
+        let exported_snapshot = crate::scene_io::parse_scene_json(&export_json).unwrap();
+        let exported_model = exported_snapshot
+            .nodes
+            .iter()
+            .find_map(|(_, node)| node.mesh_renderer.as_ref())
+            .and_then(|mesh| match &mesh.mesh {
+                MeshKind::Gltf { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(exported_model, "assets/models/ship.gltf");
+
+        let worker = Arc::new(Mutex::new(ExportWorkerState::default()));
+        let manifest = copy_project_content(&root, &tmp.join("export"), "Ship", Some(Ok(&source_json)), &worker).unwrap();
+        let exported_root = tmp.join("export");
+        let manifest_scene = safe_join(&exported_root, &manifest.default_scene).unwrap();
+        let copied_model = safe_join(&exported_root, exported_model).unwrap();
+        assert!(copied_model.is_file());
+        let copied_snapshot = crate::scene_io::parse_scene_json(&std::fs::read_to_string(manifest_scene).unwrap()).unwrap();
+        let copied_model_path = copied_snapshot
+            .nodes
+            .iter()
+            .find_map(|(_, node)| node.mesh_renderer.as_ref())
+            .and_then(|mesh| match &mesh.mesh {
+                MeshKind::Gltf { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(copied_model_path, "assets/models/ship.gltf");
+
+        let outside = tmp.join("outside.gltf");
+        std::fs::write(&outside, "{}\n").unwrap();
+        assert!(project_relative_model_path(&root, &outside.to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Exercises the whole "no C compiler on this machine" path: clears

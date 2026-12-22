@@ -367,8 +367,16 @@ impl MmapInner {
         _huge: Option<u8>,
         _no_reserve: bool,
     ) -> io::Result<MmapInner> {
+        if len == 0 {
+            return Ok(MmapInner {
+                handle: None,
+                ptr: empty_slice_ptr(),
+                len: 0,
+                copy: false,
+            });
+        }
         // Ensure a non-zero length for the underlying mapping
-        let mapped_len = len.max(1);
+        let mapped_len = len;
         unsafe {
             // Create a mapping and view with maximum access permissions, then use `VirtualProtect`
             // to set the actual `Protection`. This way, we can set more permissive protection later

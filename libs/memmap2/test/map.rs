@@ -124,6 +124,11 @@ fn map_anon() {
 #[test]
 fn map_anon_zero_len() {
     assert!(MmapOptions::new().map_anon().unwrap().is_empty());
+    assert!(MmapMut::map_anon(0)
+        .unwrap()
+        .make_read_only()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

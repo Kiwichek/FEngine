@@ -1,6 +1,7 @@
 pub mod mesh;
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use fengine_math::{Mat4, Quat, Transform, Vec3};
@@ -21,6 +22,8 @@ pub enum SceneError {
     GltfLoad(String, String),
     #[error("failed to serialize/deserialize scene: {0}")]
     Serde(String),
+    #[error("invalid scene data: {0}")]
+    InvalidScene(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -197,6 +200,9 @@ pub struct SceneWorld {
     pub ragdolls: HashMap<NodeId, KinesisCharacter>,
 }
 
+const MAX_SCENE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SCENE_NODES: usize = 100_000;
+
 impl SceneWorld {
     pub fn new() -> Self {
         let mut nodes = SlotMap::with_key();
@@ -229,29 +235,98 @@ impl SceneWorld {
     }
 
     pub fn restore(&mut self, snap: SceneSnapshot) {
+        if let Err(err) = self.try_restore(snap) {
+            log::error!("Refusing to restore invalid scene snapshot: {err}");
+        }
+    }
+
+    /// Validates and restores a serialized scene snapshot.
+    pub fn try_restore(&mut self, mut snap: SceneSnapshot) -> Result<(), SceneError> {
+        validate_snapshot(&snap)?;
+        for (_, node) in snap.nodes.iter_mut() {
+            node.transform.rotation = normalize_quaternion(node.transform.rotation)
+                .expect("snapshot validation checked quaternion magnitude");
+        }
         self.nodes = snap.nodes;
         self.root = snap.root;
         self.rebuild_physics();
+        Ok(())
     }
 
     pub fn save_json(&self, path: impl AsRef<Path>) -> Result<(), SceneError> {
         let snap = self.snapshot();
         let json = serde_json::to_string_pretty(&snap)
             .map_err(|e| SceneError::Serde(e.to_string()))?;
-        std::fs::write(path, json)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(SceneError::InvalidScene(
+                "scene output must be a regular, non-symlink file".into(),
+            ));
+        }
+        file.write_all(json.as_bytes())?;
         Ok(())
     }
 
     pub fn load_json(&mut self, path: impl AsRef<Path>) -> Result<(), SceneError> {
-        let json = std::fs::read_to_string(path)?;
+        let path = path.as_ref();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(SceneError::InvalidScene(
+                "scene must be loaded from a regular, non-symlink file".into(),
+            ));
+        }
+        if metadata.len() > MAX_SCENE_FILE_BYTES {
+            return Err(SceneError::InvalidScene(format!(
+                "scene file exceeds the {} MiB size limit",
+                MAX_SCENE_FILE_BYTES / (1024 * 1024)
+            )));
+        }
+        let mut json = String::with_capacity(metadata.len() as usize);
+        file.take(MAX_SCENE_FILE_BYTES + 1).read_to_string(&mut json)?;
+        if json.len() as u64 > MAX_SCENE_FILE_BYTES {
+            return Err(SceneError::InvalidScene(format!(
+                "scene file exceeds the {} MiB size limit",
+                MAX_SCENE_FILE_BYTES / (1024 * 1024)
+            )));
+        }
         let snap: SceneSnapshot =
             serde_json::from_str(&json).map_err(|e| SceneError::Serde(e.to_string()))?;
-        self.restore(snap);
+        self.try_restore(snap)?;
         Ok(())
     }
 
     pub fn spawn_node(&mut self, name: impl Into<String>, parent: Option<NodeId>) -> NodeId {
-        let parent_id = parent.unwrap_or(self.root);
+        let parent_id = parent
+            .filter(|id| self.nodes.contains_key(*id))
+            .unwrap_or(self.root);
         let id = self.nodes.insert(Node::empty(name, Some(parent_id)));
         if let Some(p) = self.nodes.get_mut(parent_id) {
             p.children.push(id);
@@ -352,8 +427,25 @@ impl SceneWorld {
             if !node.enabled {
                 continue;
             }
+            if !node.transform.translation.is_finite()
+                || node.transform.translation.abs().max_element() > 1.0e6
+                || !node.transform.scale.is_finite()
+            {
+                log::warn!("Skipping scene node {} with a non-finite transform", node.name);
+                if let Some(n) = self.nodes.get_mut(id) {
+                    n.rigid_body = None;
+                }
+                continue;
+            }
+            let rotation = normalize_quaternion(node.transform.rotation).unwrap_or_else(|| {
+                log::warn!(
+                    "Using identity rotation for scene node {} with an invalid quaternion",
+                    node.name
+                );
+                Quat::IDENTITY
+            });
             if let Some(rag) = node.ragdoll.as_ref() {
-                let fwd = node.transform.rotation * Vec3::Z;
+                let fwd = rotation * Vec3::Z;
                 let yaw = fwd.x.atan2(fwd.z);
                 let mut cfg = KinesisConfig::default();
                 cfg.apply_preset(rag.preset);
@@ -378,8 +470,41 @@ impl SceneWorld {
                 continue;
             };
 
+            if !node.transform.translation.is_finite()
+                || node.transform.translation.abs().max_element() > 1.0e6
+                || !node.transform.scale.is_finite()
+                || !phys.half_extents.is_finite()
+                || !phys.initial_velocity.is_finite()
+                || phys.initial_velocity.abs().max_element() > 1.0e4
+                || !phys.restitution.is_finite()
+                || !phys.friction.is_finite()
+                || phys.half_extents.x < 0.0
+                || phys.half_extents.y < 0.0
+                || phys.half_extents.z < 0.0
+                || !(0.0..=1.0).contains(&phys.restitution)
+                || !(0.0..=1.0).contains(&phys.friction)
+            {
+                if let Some(n) = self.nodes.get_mut(id) {
+                    n.rigid_body = None;
+                }
+                log::warn!("Skipping invalid physics component on scene node {}", node.name);
+                continue;
+            }
+
+            let he = phys.half_extents * node.transform.scale.abs().max(Vec3::splat(0.01));
+            if !he.is_finite() || he.min_element() <= 0.0 || he.max_element() > 1.0e6 {
+                if let Some(n) = self.nodes.get_mut(id) {
+                    n.rigid_body = None;
+                }
+                log::warn!(
+                    "Skipping physics component with unsafe collider dimensions on scene node {}",
+                    node.name
+                );
+                continue;
+            }
+
             let pos = node.transform.translation;
-            let rot = node.transform.rotation;
+            let rot = quaternion_to_scaled_axis(rotation);
             let builder = match phys.body_type {
                 PhysicsBodyType::Dynamic => RigidBodyBuilder::dynamic(),
                 PhysicsBodyType::Static => RigidBodyBuilder::fixed(),
@@ -387,14 +512,13 @@ impl SceneWorld {
             };
             let rb = builder
                 .translation(vector![pos.x, pos.y, pos.z])
-                .rotation(AngVector::new(rot.x, rot.y, rot.z))
+                .rotation(rot)
                 .linvel(vector![
                     phys.initial_velocity.x,
                     phys.initial_velocity.y,
                     phys.initial_velocity.z
                 ])
                 .build();
-            let he = phys.half_extents * node.transform.scale.abs().max(Vec3::splat(0.01));
             let collider = ColliderBuilder::cuboid(he.x, he.y, he.z)
                 .restitution(phys.restitution)
                 .friction(phys.friction)
@@ -412,6 +536,9 @@ impl SceneWorld {
 
     /// Steps Rapier3D physics + Kinesis active ragdolls and syncs transforms back to scene nodes.
     pub fn step_physics(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         let clamped_dt = dt.clamp(1.0 / 240.0, 1.0 / 15.0);
         self.query_pipeline.update(&self.collider_set);
         // Resolve hand and foot contacts between controller ticks, including at low render rates.
@@ -661,6 +788,9 @@ impl SceneWorld {
 
     /// Ray-OBB picking against all enabled nodes with a `MeshRendererComponent` or `LightComponent`.
     pub fn raycast_nodes(&self, ray_origin: Vec3, ray_dir: Vec3) -> Option<(NodeId, f32)> {
+        if !ray_origin.is_finite() || !ray_dir.is_finite() || ray_dir.length_squared() < 1e-12 {
+            return None;
+        }
         let mut closest: Option<(NodeId, f32)> = None;
         for (id, node) in self.nodes.iter() {
             if id == self.root || !node.enabled {
@@ -670,6 +800,10 @@ impl SceneWorld {
                 continue;
             }
             let world_mat = self.world_matrix(id);
+            let determinant = world_mat.determinant();
+            if !determinant.is_finite() || determinant.abs() < 1e-12 {
+                continue;
+            }
             let inv = world_mat.inverse();
             let local_origin = inv.transform_point3(ray_origin);
             let local_dir = inv.transform_vector3(ray_dir).normalize_or_zero();
@@ -703,17 +837,49 @@ impl SceneWorld {
     pub fn import_gltf_hierarchy(&mut self, path: impl AsRef<Path>) -> Result<Vec<NodeId>, SceneError> {
         let path_ref = path.as_ref();
         let path_str = path_ref.to_string_lossy().to_string();
-        let (doc, _, _) = gltf::import(path_ref)
+        let metadata = std::fs::metadata(path_ref)
             .map_err(|e| SceneError::GltfLoad(path_str.clone(), e.to_string()))?;
+        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+            return Err(SceneError::GltfLoad(
+                path_str,
+                "glTF model is not a regular file or exceeds the 64 MiB size limit".into(),
+            ));
+        }
+        // Hierarchy import only needs document metadata; parsing without importing
+        // external buffers/images avoids opening arbitrary resource URIs.
+        let parsed = mesh::open_gltf_document(path_ref)?;
+
+        for g_node in parsed.nodes() {
+            let (translation, rotation, scale) = g_node.transform().decomposed();
+            if normalize_quaternion(Quat::from_array(rotation)).is_none() {
+                return Err(SceneError::GltfLoad(
+                    path_str.clone(),
+                    format!("glTF node {:?} has an invalid rotation quaternion", g_node.name()),
+                ));
+            }
+            let translation = Vec3::from_array(translation);
+            let scale = Vec3::from_array(scale);
+            if !translation.is_finite()
+                || translation.abs().max_element() > 1.0e6
+                || !scale.is_finite()
+                || scale.abs().max_element() > 1.0e6
+            {
+                return Err(SceneError::GltfLoad(
+                    path_str.clone(),
+                    format!("glTF node {:?} has an unsafe transform", g_node.name()),
+                ));
+            }
+        }
 
         let mut spawned = Vec::new();
-        for g_node in doc.nodes() {
+        for g_node in parsed.nodes() {
             let name = g_node.name().unwrap_or("GltfNode").to_string();
             let id = self.spawn_node(name, Some(self.root));
             let (t, r, s) = g_node.transform().decomposed();
             if let Some(node) = self.nodes.get_mut(id) {
                 node.transform.translation = Vec3::from_array(t);
-                node.transform.rotation = Quat::from_array(r);
+                let rotation = Quat::from_array(r);
+                node.transform.rotation = normalize_quaternion(rotation).unwrap_or(Quat::IDENTITY);
                 node.transform.scale = Vec3::from_array(s);
                 if let Some(mesh) = g_node.mesh() {
                     let (metallic, roughness) = mesh
@@ -768,6 +934,212 @@ fn ray_aabb(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3) -> Option<f32> {
         }
     }
     Some(tmin)
+}
+
+fn validate_snapshot(snap: &SceneSnapshot) -> Result<(), SceneError> {
+    if snap.nodes.len() > MAX_SCENE_NODES {
+        return Err(SceneError::InvalidScene(format!(
+            "scene exceeds the {MAX_SCENE_NODES}-node limit"
+        )));
+    }
+    if !snap.nodes.contains_key(snap.root) {
+        return Err(SceneError::InvalidScene("root node does not exist".into()));
+    }
+    if snap.nodes[snap.root].parent.is_some() {
+        return Err(SceneError::InvalidScene("root node has a parent".into()));
+    }
+
+    let expected_edges = snap.nodes.len().saturating_sub(1);
+    let mut edge_count = 0usize;
+    let mut listed_edges = std::collections::HashSet::with_capacity(expected_edges);
+    for (parent_id, node) in snap.nodes.iter() {
+        for child_id in &node.children {
+            edge_count = edge_count.saturating_add(1);
+            if edge_count > expected_edges {
+                return Err(SceneError::InvalidScene(
+                    "scene hierarchy has too many child references".into(),
+                ));
+            }
+            if !listed_edges.insert((parent_id, *child_id)) {
+                return Err(SceneError::InvalidScene(format!(
+                    "node {:?} lists a child more than once",
+                    parent_id
+                )));
+            }
+        }
+    }
+    if edge_count != expected_edges {
+        return Err(SceneError::InvalidScene(
+            "scene hierarchy has missing child references".into(),
+        ));
+    }
+
+    for (id, node) in snap.nodes.iter() {
+        if !node.transform.translation.is_finite()
+            || node.transform.translation.abs().max_element() > 1.0e6
+            || normalize_quaternion(node.transform.rotation).is_none()
+            || !node.transform.scale.is_finite()
+            || node.transform.scale.abs().max_element() > 1.0e6
+        {
+            return Err(SceneError::InvalidScene(format!(
+                "node {:?} has a non-finite transform or invalid rotation quaternion",
+                id
+            )));
+        }
+        if let Some(physics) = &node.physics {
+            let scaled_half_extents =
+                physics.half_extents * node.transform.scale.abs().max(Vec3::splat(0.01));
+            if !physics.half_extents.is_finite()
+                || !physics.initial_velocity.is_finite()
+                || physics.initial_velocity.abs().max_element() > 1.0e4
+                || !physics.restitution.is_finite()
+                || !physics.friction.is_finite()
+                || !scaled_half_extents.is_finite()
+                || scaled_half_extents.min_element() <= 0.0
+                || scaled_half_extents.max_element() > 1.0e6
+                || physics.half_extents.x < 0.0
+                || physics.half_extents.y < 0.0
+                || physics.half_extents.z < 0.0
+                || !(0.0..=1.0).contains(&physics.restitution)
+                || !(0.0..=1.0).contains(&physics.friction)
+            {
+                return Err(SceneError::InvalidScene(format!(
+                    "node {:?} has non-finite physics values",
+                    id
+                )));
+            }
+        }
+        if let Some(light) = &node.light {
+            if light.color.iter().any(|v| !v.is_finite()) || !light.intensity.is_finite() {
+                return Err(SceneError::InvalidScene(format!(
+                    "node {:?} has non-finite light values",
+                    id
+                )));
+            }
+            if let LightKind::Point { range } = light.kind {
+                if !range.is_finite() {
+                    return Err(SceneError::InvalidScene(format!(
+                        "node {:?} has a non-finite light range",
+                        id
+                    )));
+                }
+            }
+        }
+        if let Some(mesh) = &node.mesh_renderer {
+            if mesh.material.base_color.iter().any(|v| !v.is_finite())
+                || !mesh.material.metallic.is_finite()
+                || !mesh.material.roughness.is_finite()
+            {
+                return Err(SceneError::InvalidScene(format!(
+                    "node {:?} has non-finite material values",
+                    id
+                )));
+            }
+        }
+        if let Some(ragdoll) = &node.ragdoll {
+            if !ragdoll.muscle_strength.is_finite() || !ragdoll.balance_strength.is_finite() {
+                return Err(SceneError::InvalidScene(format!(
+                    "node {:?} has non-finite ragdoll values",
+                    id
+                )));
+            }
+        }
+
+        if id != snap.root {
+            let parent = node.parent.ok_or_else(|| {
+                SceneError::InvalidScene(format!("node {:?} has no parent", id))
+            })?;
+            let parent_node = snap.nodes.get(parent).ok_or_else(|| {
+                SceneError::InvalidScene(format!("node {:?} references a missing parent", id))
+            })?;
+            if !listed_edges.contains(&(parent, id)) {
+                return Err(SceneError::InvalidScene(format!(
+                    "parent of node {:?} does not list it as a child",
+                    id
+                )));
+            }
+        }
+
+        for child in &node.children {
+            let child_node = snap.nodes.get(*child).ok_or_else(|| {
+                SceneError::InvalidScene(format!("node {:?} references a missing child", id))
+            })?;
+            if child_node.parent != Some(id) {
+                return Err(SceneError::InvalidScene(format!(
+                    "child {:?} does not refer back to its parent",
+                    child
+                )));
+            }
+        }
+
+        let mut visited = std::collections::HashSet::new();
+        let mut current = Some(id);
+        while let Some(ancestor) = current {
+            if visited.len() > 64 {
+                return Err(SceneError::InvalidScene(format!(
+                    "node {:?} exceeds the supported hierarchy depth",
+                    id
+                )));
+            }
+            if !visited.insert(ancestor) {
+                return Err(SceneError::InvalidScene(format!(
+                    "cycle in parent chain at node {:?}",
+                    ancestor
+                )));
+            }
+            if ancestor == snap.root {
+                break;
+            }
+            current = snap.nodes.get(ancestor).and_then(|n| n.parent);
+        }
+        if !visited.contains(&snap.root) {
+            return Err(SceneError::InvalidScene(format!(
+                "node {:?} is not connected to the root",
+                id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes quaternions without overflowing on large, finite components.
+/// `None` denotes a non-finite or zero quaternion.
+fn normalize_quaternion(rotation: Quat) -> Option<Quat> {
+    if !rotation.is_finite() {
+        return None;
+    }
+    let scale = rotation
+        .x
+        .abs()
+        .max(rotation.y.abs())
+        .max(rotation.z.abs())
+        .max(rotation.w.abs());
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let scaled = Quat::from_xyzw(
+        rotation.x / scale,
+        rotation.y / scale,
+        rotation.z / scale,
+        rotation.w / scale,
+    );
+    let length = scaled.length();
+    if length == 0.0 || !length.is_finite() {
+        return None;
+    }
+    Some(Quat::from_xyzw(
+        scaled.x / length,
+        scaled.y / length,
+        scaled.z / length,
+        scaled.w / length,
+    ))
+}
+
+/// Converts a normalized quaternion to Rapier's scaled-axis angular-vector form.
+fn quaternion_to_scaled_axis(rotation: Quat) -> AngVector<Real> {
+    let rotation = normalize_quaternion(rotation).unwrap_or(Quat::IDENTITY);
+    let (axis, angle) = rotation.to_axis_angle();
+    AngVector::new(axis.x * angle, axis.y * angle, axis.z * angle)
 }
 
 impl Default for SceneWorld {
@@ -839,5 +1211,105 @@ mod tests {
         let mut restored = SceneWorld::new();
         restored.restore(snap);
         assert_eq!(restored.ragdolls.len(), 1);
+    }
+
+    #[test]
+    fn invalid_snapshot_does_not_replace_live_scene() {
+        let mut world = SceneWorld::new();
+        let existing = world.spawn_node("Existing", None);
+        let mut invalid = world.snapshot();
+        invalid.nodes.remove(invalid.root);
+
+        assert!(world.try_restore(invalid).is_err());
+        assert!(world.nodes.contains_key(existing));
+        assert!(world.nodes.contains_key(world.root));
+    }
+
+    #[test]
+    fn invalid_physics_values_are_rejected_from_snapshots() {
+        let mut world = SceneWorld::new();
+        let id = world.spawn_node("Bad body", None);
+        world.nodes[id].physics = Some(PhysicsComponent {
+            half_extents: Vec3::new(-1.0, 1.0, 1.0),
+            ..Default::default()
+        });
+
+        assert!(matches!(
+            world.try_restore(world.snapshot()),
+            Err(SceneError::InvalidScene(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_step_delta_is_ignored() {
+        let mut world = SceneWorld::new();
+        let id = world.spawn_node("Body", None);
+        world.add_dynamic_box(id, Vec3::splat(0.5));
+        let before = world.integration_parameters.dt;
+
+        world.step_physics(f32::NAN);
+        world.step_physics(f32::INFINITY);
+        world.step_physics(0.0);
+
+        assert_eq!(world.integration_parameters.dt, before);
+    }
+
+    #[test]
+    fn physics_body_uses_normalized_quaternion_scaled_axis() {
+        let mut world = SceneWorld::new();
+        let id = world.spawn_node("Quarter turn", None);
+        world.nodes[id].transform.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        world.nodes[id].physics = Some(PhysicsComponent::default());
+        world.rebuild_physics();
+
+        let handle = world.nodes[id].rigid_body.unwrap();
+        let rotation = world.rigid_body_set[handle].rotation();
+        assert!((rotation.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        let rotated_x = rotation.transform_vector(&vector![1.0, 0.0, 0.0]);
+        assert!((rotated_x.z + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn invalid_quaternion_falls_back_to_identity_for_physics() {
+        let mut world = SceneWorld::new();
+        let id = world.spawn_node("Invalid rotation", None);
+        world.nodes[id].transform.rotation = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+        world.nodes[id].physics = Some(PhysicsComponent::default());
+        world.rebuild_physics();
+
+        let handle = world.nodes[id].rigid_body.unwrap();
+        assert!(world.rigid_body_set[handle].rotation().angle() < 1e-6);
+    }
+
+    #[test]
+    fn restore_normalizes_valid_non_unit_quaternion() {
+        let mut world = SceneWorld::new();
+        let id = world.spawn_node("Scaled rotation", None);
+        let mut snapshot = world.snapshot();
+        let quarter_turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        snapshot.nodes[id].transform.rotation = Quat::from_xyzw(
+            quarter_turn.x * 3.0,
+            quarter_turn.y * 3.0,
+            quarter_turn.z * 3.0,
+            quarter_turn.w * 3.0,
+        );
+
+        world.try_restore(snapshot).unwrap();
+        assert!((world.nodes[id].transform.rotation.length() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn restore_rejects_zero_quaternion_without_changing_world() {
+        let mut world = SceneWorld::new();
+        let existing = world.spawn_node("Existing", None);
+        let mut snapshot = world.snapshot();
+        snapshot.nodes[existing].transform.rotation = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+
+        assert!(matches!(
+            world.try_restore(snapshot),
+            Err(SceneError::InvalidScene(_))
+        ));
+        assert!(world.nodes.contains_key(existing));
+        assert_eq!(world.nodes[existing].transform.rotation, Quat::IDENTITY);
     }
 }

@@ -1,11 +1,14 @@
 mod camera;
 mod commands;
 mod export;
+mod gltf_safety;
 mod node_graph;
 mod panels;
+mod path_safety;
+mod scene_io;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText, Sense, Ui};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
@@ -103,7 +106,12 @@ impl MeshCache {
         }
     }
 
-    fn key_for(&mut self, kind: &MeshKind) -> u64 {
+    fn key_for(
+        &mut self,
+        kind: &MeshKind,
+        project_root: &Path,
+        trusted_external_models: &std::collections::HashSet<PathBuf>,
+    ) -> u64 {
         match kind {
             MeshKind::Cube => 1,
             MeshKind::Sphere => 2,
@@ -115,7 +123,32 @@ impl MeshCache {
                 mesh_index.hash(&mut h);
                 let key = (h.finish() & 0x7FFF_FFFF_FFFF_FFFF).max(100);
                 if !self.cpu_meshes.contains_key(&key) {
-                    match load_gltf_meshes(path) {
+                    let (resolved_path, is_external) = match crate::gltf_safety::resolve_project_model_path(
+                        Path::new(path),
+                        project_root,
+                    ) {
+                        Ok((resolved, _)) => (resolved, false),
+                        Err(project_error) => match crate::gltf_safety::resolve_editor_model_path(
+                            Path::new(path),
+                            project_root,
+                        ) {
+                            Ok(resolved) if trusted_external_models.contains(&resolved) => (resolved, true),
+                            _ => {
+                                log::error!("Refusing unsafe glTF mesh {path}: {project_error}");
+                                return 1;
+                            }
+                        },
+                    };
+                    let preflight = if is_external {
+                        crate::gltf_safety::preflight_gltf_editor_model(&resolved_path, project_root)
+                    } else {
+                        crate::gltf_safety::preflight_gltf_resources(&resolved_path, project_root)
+                    };
+                    if let Err(err) = preflight {
+                        log::error!("Refusing unsafe or oversized glTF mesh {path}: {err}");
+                        return 1;
+                    }
+                    match load_gltf_meshes(&resolved_path) {
                         Ok(meshes) => {
                             if let Some(m) = meshes.into_iter().nth(*mesh_index) {
                                 self.cpu_meshes.insert(key, m);
@@ -219,8 +252,10 @@ struct FEngineEditor {
     message_log: MessageLogState,
     snarl: Snarl<GraphNode>,
     vfs: VfsManager,
+    watcher_root: PathBuf,
     watcher: Option<HotReloadWatcher>,
     mesh_cache: MeshCache,
+    trusted_external_models: std::collections::HashSet<PathBuf>,
 }
 
 impl FEngineEditor {
@@ -269,9 +304,11 @@ impl FEngineEditor {
             asset_browser: AssetBrowserState::new(project_root.clone()),
             message_log: MessageLogState::new(),
             snarl: create_default_snarl(),
-            vfs: VfsManager::new(project_root),
+            vfs: VfsManager::new(project_root.clone()),
+            watcher_root: project_root,
             watcher,
             mesh_cache: MeshCache::new(),
+            trusted_external_models: std::collections::HashSet::new(),
         }
     }
 
@@ -508,7 +545,7 @@ impl FEngineEditor {
             dlg.save_file()
         });
         if let Some(p) = path {
-            match world.save_json(&p) {
+            match scene_io::save_scene(world, &p) {
                 Ok(()) => {
                     log::info!("Saved scene to {}", p.display());
                     self.current_scene_path = Some(p);
@@ -527,8 +564,8 @@ impl FEngineEditor {
         script: &mut fengine_script::ScriptEngine,
     ) {
         let clean_name = name.trim();
-        if clean_name.is_empty() {
-            log::error!("Project name cannot be empty");
+        if !path_safety::safe_file_name_component(clean_name) {
+            log::error!("Project name must be a safe single folder name");
             return;
         }
         let project_dir = parent_dir.join(clean_name);
@@ -536,8 +573,13 @@ impl FEngineEditor {
         let mut starter = SceneWorld::new();
         let mut starter_sel = None;
         Self::setup_starter_scene(&mut starter, &mut starter_sel);
-        let starter_json = serde_json::to_string_pretty(&starter.snapshot())
-            .unwrap_or_else(|_| "{}".to_string());
+        let starter_json = match scene_io::serialize_scene(&starter) {
+            Ok(json) => json,
+            Err(error) => {
+                log::error!("Could not serialize starter scene: {error}");
+                return;
+            }
+        };
 
         match FEngineProject::create_in_dir(&project_dir, clean_name, &starter_json) {
             Ok(_) => {
@@ -554,57 +596,137 @@ impl FEngineEditor {
         world: &mut SceneWorld,
         script: &mut fengine_script::ScriptEngine,
     ) {
-        let Some(root_dir) = fproj_path.parent().map(PathBuf::from) else {
+        let Some(raw_root_dir) = fproj_path.parent().map(PathBuf::from) else {
             return;
         };
-        let manifest = match FEngineProject::load(&fproj_path) {
-            Ok(m) => m,
+        let Some(root_dir) = path_safety::canonical_project_root(&raw_root_dir) else {
+            log::error!("Refusing project with an unsafe or missing root: {}", raw_root_dir.display());
+            return;
+        };
+        let Some(manifest_name) = fproj_path.file_name() else {
+            log::error!("Project manifest has no file name: {}", fproj_path.display());
+            return;
+        };
+        if manifest_name != std::ffi::OsStr::new(PROJECT_FILE_NAME) {
+            log::error!("Selected file is not named {}", PROJECT_FILE_NAME);
+            return;
+        }
+        let safe_manifest_candidate = root_dir.join(manifest_name);
+        let (safe_fproj_path, manifest_json) = match path_safety::read_project_regular_file(
+            &root_dir,
+            &safe_manifest_candidate,
+        ) {
+            Ok(value) => value,
             Err(err) => {
-                log::error!("Failed to load project {}: {err}", fproj_path.display());
+                log::error!("Refusing unsafe project manifest {}: {err}", fproj_path.display());
                 return;
             }
         };
+        let manifest: FEngineProject = match serde_json::from_str(&manifest_json) {
+            Ok(m) => m,
+            Err(err) => {
+                log::error!("Failed to parse project {}: {err}", safe_fproj_path.display());
+                return;
+            }
+        };
+        if [
+            manifest.default_scene.as_str(),
+            manifest.entry_script.as_str(),
+            manifest.assets_dir.as_str(),
+        ]
+        .iter()
+        .any(|path| path_safety::relative_path(path).is_none())
+        {
+            log::error!("Project manifest contains an unsafe relative path");
+            return;
+        }
+
+        let scene_path = match path_safety::safe_project_path(
+            &root_dir,
+            &path_safety::relative_path(&manifest.default_scene).unwrap_or_default(),
+        ) {
+            Some(path) => path,
+            None => {
+                log::error!("Project default scene path is unsafe: {}", manifest.default_scene);
+                return;
+            }
+        };
+        let script_path = match path_safety::safe_project_path(
+            &root_dir,
+            &path_safety::relative_path(&manifest.entry_script).unwrap_or_default(),
+        ) {
+            Some(path) => path,
+            None => {
+                log::error!("Project entry script path is unsafe: {}", manifest.entry_script);
+                return;
+            }
+        };
+        let loaded_scene = if scene_path.exists() {
+            match scene_io::load_scene(&scene_path) {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    log::error!("Failed to load project scene {}: {error}", scene_path.display());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         self.vfs = VfsManager::new(&root_dir);
+        self.trusted_external_models.clear();
+        self.watcher_root = root_dir.clone();
         self.asset_browser = AssetBrowserState::new(root_dir.clone());
         self.watcher = HotReloadWatcher::new(&root_dir).ok();
 
-        let scene_path = root_dir.join(&manifest.default_scene);
-        if scene_path.exists() {
-            self.open_scene(scene_path, world);
+        if let Some(snapshot) = loaded_scene {
+            world.restore(snapshot);
+            self.current_scene_path = Some(scene_path.clone());
+            self.selected_node = None;
+            self.commands.clear();
+            log::info!("Loaded scene from {}", scene_path.display());
         } else {
             *world = SceneWorld::new();
             Self::setup_starter_scene(world, &mut self.selected_node);
             self.current_scene_path = Some(scene_path);
         }
 
-        let script_path = root_dir.join(&manifest.entry_script);
         if script_path.exists() {
-            if let Err(err) = script.load_file(&script_path) {
-                log::error!("Failed to load project script {}: {err}", script_path.display());
+            match path_safety::read_project_regular_file(&root_dir, &script_path) {
+                Ok((safe_path, source)) => {
+                    if let Err(err) = script.load_source(&source, safe_path.to_string_lossy().as_ref()) {
+                        log::error!("Failed to load project script {}: {err}", safe_path.display());
+                    }
+                }
+                Err(err) => log::error!("Refusing unsafe project script {}: {err}", script_path.display()),
             }
         }
 
-        FEngineProject::save_recent_project(&fproj_path);
-        self.recent_project = Some(fproj_path.clone());
+        FEngineProject::save_recent_project(&safe_fproj_path);
+        self.recent_project = Some(safe_fproj_path.clone());
         self.show_project_hub = false;
         log::info!("Opened project '{}' ({})", manifest.name, root_dir.display());
         self.active_project = Some(ActiveProject {
             manifest,
             root_dir,
-            fproj_path,
+            fproj_path: safe_fproj_path,
         });
     }
 
-    fn open_scene(&mut self, path: PathBuf, world: &mut SceneWorld) {
-        match world.load_json(&path) {
-            Ok(()) => {
+    fn open_scene(&mut self, path: PathBuf, world: &mut SceneWorld) -> bool {
+        match scene_io::load_scene(&path) {
+            Ok(snapshot) => {
+                world.restore(snapshot);
                 self.current_scene_path = Some(path.clone());
                 self.selected_node = None;
                 self.commands.clear();
                 log::info!("Loaded scene from {}", path.display());
+                true
             }
-            Err(err) => log::error!("Open scene failed: {err}"),
+            Err(err) => {
+                log::error!("Open scene failed: {err}");
+                false
+            }
         }
     }
 }
@@ -646,7 +768,27 @@ impl<'a, 'b> TabViewer for EditorTabViewer<'a, 'b> {
             EditorTab::AssetBrowser => {
                 match show_asset_browser(ui, &mut self.editor.asset_browser, &self.editor.vfs) {
                     AssetAction::ImportGltf(path) => {
-                        match self.engine.scene.import_gltf_hierarchy(&path) {
+                        if let Err(error) = gltf_safety::preflight_gltf_editor_model(
+                            &path,
+                            self.editor.vfs.project_root(),
+                        ) {
+                            log::error!("glTF import rejected: {error}");
+                            return;
+                        }
+                        let resolved_path = match gltf_safety::resolve_editor_model_path(
+                            &path,
+                            self.editor.vfs.project_root(),
+                        ) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                log::error!("glTF import rejected: {error}");
+                                return;
+                            }
+                        };
+                        if !resolved_path.starts_with(self.editor.vfs.project_root()) {
+                            self.editor.trusted_external_models.insert(resolved_path.clone());
+                        }
+                        match self.engine.scene.import_gltf_hierarchy(&resolved_path) {
                             Ok(ids) => {
                                 log::info!("Imported {} nodes from {}", ids.len(), path.display());
                                 if let Some(&first) = ids.first() {
@@ -657,9 +799,23 @@ impl<'a, 'b> TabViewer for EditorTabViewer<'a, 'b> {
                         }
                     }
                     AssetAction::OpenScene(path) => {
-                        self.editor.open_scene(path, self.engine.scene);
+                        if let Some(path) = path_safety::safe_project_abs_path(
+                            self.editor.vfs.project_root(),
+                            &path,
+                        ) {
+                            self.editor.open_scene(path, self.engine.scene);
+                        } else {
+                            log::error!("Refusing to open an unsafe or stale project scene path");
+                        }
                     }
                     AssetAction::AttachScript(path) => {
+                        let Some(path) = path_safety::safe_project_abs_path(
+                            self.editor.vfs.project_root(),
+                            &path,
+                        ) else {
+                            log::error!("Refusing to attach an unsafe or stale project script path");
+                            return;
+                        };
                         if let Some(sel) = self.editor.selected_node {
                             let old = self
                                 .engine
@@ -1300,7 +1456,14 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                 }
             }
             if let Some(mr) = &node.mesh_renderer {
-                let mesh_key = self.editor.mesh_cache.key_for(&mr.mesh);
+                let mesh_key = self
+                    .editor
+                    .mesh_cache
+                    .key_for(
+                        &mr.mesh,
+                        self.editor.vfs.project_root(),
+                        &self.editor.trusted_external_models,
+                    );
                 let (bmin, bmax) = self
                     .editor
                     .mesh_cache
@@ -1511,8 +1674,20 @@ impl GameCallbacks for FEngineEditor {
                 self.asset_browser.needs_refresh = true;
                 for path in changed {
                     if path.extension().and_then(|e| e.to_str()) == Some("luau") {
-                        log::info!("Hot-reloading Luau script: {}", path.display());
-                        let _ = engine.script.load_file(&path);
+                        if let Ok((safe_path, source)) = path_safety::read_project_regular_file(
+                            &self.watcher_root,
+                            &path,
+                        ) {
+                            log::info!("Hot-reloading Luau script: {}", safe_path.display());
+                            if let Err(error) = engine.script.load_source(&source, safe_path.to_string_lossy().as_ref()) {
+                                log::error!("Hot-reload failed for {}: {error}", safe_path.display());
+                            }
+                        } else {
+                            log::warn!(
+                                "Ignoring unsafe, missing, or non-regular hot-reload path: {}",
+                                path.display()
+                            );
+                        }
                     }
                 }
             }
@@ -1590,7 +1765,18 @@ impl GameCallbacks for FEngineEditor {
                     }
                     if let Some(proj) = &self.active_project {
                         if ui.button("Save Project & Scene").clicked() {
-                            let _ = proj.manifest.save(&proj.fproj_path);
+                            match serde_json::to_string_pretty(&proj.manifest) {
+                                Ok(json) => {
+                                    if let Err(error) = path_safety::write_project_regular_file(
+                                        &proj.root_dir,
+                                        &proj.fproj_path,
+                                        json.as_bytes(),
+                                    ) {
+                                        log::error!("Failed to save project manifest: {error}");
+                                    }
+                                }
+                                Err(error) => log::error!("Failed to serialize project manifest: {error}"),
+                            }
                             self.save_scene(engine.scene, false);
                             ui.close();
                         }
@@ -1614,7 +1800,14 @@ impl GameCallbacks for FEngineEditor {
                             dlg = dlg.set_directory(proj.root_dir.join("scenes"));
                         }
                         if let Some(p) = dlg.pick_file() {
-                            self.open_scene(p, engine.scene);
+                            if let Some(safe_path) = path_safety::safe_project_abs_path(
+                                self.vfs.project_root(),
+                                &p,
+                            ) {
+                                self.open_scene(safe_path, engine.scene);
+                            } else {
+                                log::error!("Refusing to open a scene outside the active project");
+                            }
                         }
                         ui.close();
                     }
@@ -1735,14 +1928,30 @@ impl GameCallbacks for FEngineEditor {
                             .add_filter("glTF 3D", &["gltf", "glb"])
                             .pick_file()
                         {
-                            match engine.scene.import_gltf_hierarchy(&p) {
-                                Ok(ids) => {
-                                    log::info!("Imported {} glTF nodes", ids.len());
-                                    if let Some(&first) = ids.first() {
-                                        self.selected_node = Some(first);
+                            match gltf_safety::preflight_gltf_editor_model(
+                                &p,
+                                self.vfs.project_root(),
+                            ) {
+                                Ok(()) => {
+                                    match gltf_safety::resolve_editor_model_path(&p, self.vfs.project_root()) {
+                                        Ok(resolved_path) => {
+                                            if !resolved_path.starts_with(self.vfs.project_root()) {
+                                                self.trusted_external_models.insert(resolved_path.clone());
+                                            }
+                                            match engine.scene.import_gltf_hierarchy(&resolved_path) {
+                                            Ok(ids) => {
+                                                log::info!("Imported {} glTF nodes", ids.len());
+                                                if let Some(&first) = ids.first() {
+                                                    self.selected_node = Some(first);
+                                                }
+                                            }
+                                            Err(err) => log::error!("Import glTF failed: {err}"),
+                                            }
+                                        }
+                                        Err(error) => log::error!("glTF import rejected: {error}"),
                                     }
                                 }
-                                Err(err) => log::error!("Import glTF failed: {err}"),
+                                Err(error) => log::error!("glTF import rejected: {error}"),
                             }
                         }
                         ui.close();
@@ -1853,7 +2062,7 @@ impl GameCallbacks for FEngineEditor {
 
         let (proj_name, proj_root, has_project) = match &self.active_project {
             Some(p) => (p.manifest.name.as_str(), p.root_dir.as_path(), true),
-            None => ("SandboxGame", self.vfs.project_root.as_path(), false),
+            None => ("SandboxGame", self.vfs.project_root(), false),
         };
         // Always export the scene as it currently looks in the editor,
         // not just when no project is open: with a project open, the
@@ -1862,7 +2071,13 @@ impl GameCallbacks for FEngineEditor {
         // default one), and shipping the stale file from disk was a
         // classic "exported game is empty/outdated" bug.
         let live_scene_json = if self.export_dialog.open {
-            serde_json::to_string_pretty(&engine.scene.snapshot()).ok()
+            match scene_io::serialize_scene(engine.scene) {
+                Ok(json) => Some(Ok(json)),
+                Err(err) => {
+                    log::error!("Could not serialize the current scene for export: {err}");
+                    Some(Err(err))
+                }
+            }
         } else {
             None
         };
@@ -1872,7 +2087,10 @@ impl GameCallbacks for FEngineEditor {
             proj_name,
             proj_root,
             has_project,
-            live_scene_json.as_deref(),
+            live_scene_json.as_ref().map(|result| match result {
+                Ok(json) => Ok(json.as_str()),
+                Err(error) => Err(error.as_str()),
+            }),
         );
 
         // Main DockArea
