@@ -1,0 +1,8 @@
+[toolchain]
+# ozz-animation-rs 0.11.0 uses std::simd, which is still nightly-only in the
+# Rust toolchains supported by this project. Keep the exact toolchain used by
+# the vendored dependency graph so offline builds are reproducible.
+channel = "nightly-2025-10-14-x86_64-pc-windows-gnu"
+profile = "minimal"
+components = ["rustfmt"]
+targets = ["x86_64-pc-windows-gnu"]

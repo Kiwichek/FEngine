@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use fengine_core::{init_engine_logger, EngineConfig, EngineContext, GameCallbacks};
-use fengine_math::{Mat4, Quat, Vec3};
+use fengine_math::{Mat4, Vec3};
 use fengine_rhi::{SceneDrawItem, SceneFrameDrawData, SceneMeshUpload, SceneVertex};
-use fengine_scene::mesh::{create_cube, create_plane, create_uv_sphere, load_gltf_meshes, MeshData};
+use fengine_scene::mesh::{
+    create_cube, create_plane, create_uv_sphere, load_gltf_meshes, MeshData,
+};
 use fengine_scene::{LightKind, MeshKind, NodeId};
 use fengine_vfs::project::{FEngineProject, PROJECT_FILE_NAME};
 
@@ -85,15 +87,12 @@ fn gltf_uri_project_size(root: &Path, model_path: &Path, uri: &str) -> Option<u6
     {
         return None;
     }
-    if relative
-        .components()
-        .any(|component| {
-            matches!(
-                component,
-                std::path::Component::Prefix(_) | std::path::Component::RootDir
-            )
-        })
-    {
+    if relative.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    }) {
         return None;
     }
 
@@ -125,7 +124,9 @@ fn gltf_uri_project_size(root: &Path, model_path: &Path, uri: &str) -> Option<u6
 }
 
 fn gltf_image_decoded_size(uri: &str, model_path: &Path, project_root: &Path) -> Option<u64> {
-    let encoded = if let Some((metadata, payload)) = uri.strip_prefix("data:").and_then(|s| s.split_once(',')) {
+    let encoded = if let Some((metadata, payload)) =
+        uri.strip_prefix("data:").and_then(|s| s.split_once(','))
+    {
         if payload.len() as u64 > MAX_PROJECT_ASSET_BYTES.saturating_mul(2) {
             return None;
         }
@@ -153,10 +154,7 @@ fn gltf_image_decoded_size(uri: &str, model_path: &Path, project_root: &Path) ->
         if !canonical.starts_with(root) {
             return None;
         }
-        let Ok(bytes) = read_regular_file_bounded(
-            &canonical,
-            MAX_PROJECT_ASSET_BYTES,
-        ) else {
+        let Ok(bytes) = read_regular_file_bounded(&canonical, MAX_PROJECT_ASSET_BYTES) else {
             return None;
         };
         bytes
@@ -486,25 +484,33 @@ impl GameCallbacks for PlayerApp {
     fn on_init(&mut self, engine: &mut EngineContext<'_>) {
         let scene_path = resolve_project_file(&self.project_root, &self.manifest.default_scene);
         if let Some(scene_path) = scene_path.filter(|path| {
-            path.metadata()
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_PROJECT_SCENE_BYTES)
+            path.metadata().is_ok_and(|metadata| {
+                metadata.is_file() && metadata.len() <= MAX_PROJECT_SCENE_BYTES
+            })
         }) {
             if let Err(err) = engine.scene.load_json(&scene_path) {
                 log::error!("Failed to load scene {}: {err}", scene_path.display());
             }
         } else {
-            log::error!("Invalid or missing default scene path in project manifest: {}", self.manifest.default_scene);
+            log::error!(
+                "Invalid or missing default scene path in project manifest: {}",
+                self.manifest.default_scene
+            );
         }
         let script_path = resolve_project_file(&self.project_root, &self.manifest.entry_script);
         if let Some(script_path) = script_path.filter(|path| {
-            path.metadata()
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_PROJECT_ASSET_BYTES)
+            path.metadata().is_ok_and(|metadata| {
+                metadata.is_file() && metadata.len() <= MAX_PROJECT_ASSET_BYTES
+            })
         }) {
             if let Err(err) = engine.script.load_file(&script_path) {
                 log::error!("Failed to load script {}: {err}", script_path.display());
             }
         } else {
-            log::error!("Invalid or missing entry script path in project manifest: {}", self.manifest.entry_script);
+            log::error!(
+                "Invalid or missing entry script path in project manifest: {}",
+                self.manifest.entry_script
+            );
         }
         *engine.physics_paused = false;
         *engine.scripts_paused = false;
@@ -551,7 +557,8 @@ impl GameCallbacks for PlayerApp {
                     if let Some(light) = &node.light {
                         match light.kind {
                             LightKind::Directional => {
-                                let shine = (node.transform.rotation * Vec3::NEG_Z).normalize_or_zero();
+                                let shine =
+                                    (node.transform.rotation * Vec3::NEG_Z).normalize_or_zero();
                                 if shine.length_squared() > 0.01 {
                                     light_dir = -shine;
                                 }
@@ -563,10 +570,8 @@ impl GameCallbacks for PlayerApp {
                             }
                             LightKind::Point { range } => {
                                 if point_light_range <= 0.0 {
-                                    let pos = engine
-                                        .scene
-                                        .world_matrix(id)
-                                        .transform_point3(Vec3::ZERO);
+                                    let pos =
+                                        engine.scene.world_matrix(id).transform_point3(Vec3::ZERO);
                                     point_light_pos = pos.to_array();
                                     point_light_range = range.max(0.1);
                                     point_light_color = [
@@ -595,27 +600,6 @@ impl GameCallbacks for PlayerApp {
                             selected: false,
                             bounds_min: bmin,
                             bounds_max: bmax,
-                        });
-                    }
-                }
-
-                // Render active Kinesis ragdolls in exported player builds
-                for ch in engine.scene.ragdolls.values() {
-                    for bt in ch.rig.bone_transforms(&engine.scene.rigid_body_set) {
-                        let bone_mat = Mat4::from_scale_rotation_translation(
-                            bt.half_extents * 2.0,
-                            bt.rotation,
-                            bt.position,
-                        );
-                        items.push(SceneDrawItem {
-                            mesh_key: 1,
-                            model: bone_mat.to_cols_array_2d(),
-                            base_color: bt.color,
-                            metallic: 0.08,
-                            roughness: 0.65,
-                            selected: false,
-                            bounds_min: [-0.5; 3],
-                            bounds_max: [0.5; 3],
                         });
                     }
                 }
@@ -663,16 +647,17 @@ mod tests {
     #[test]
     fn percent_decode_data_handles_plain_and_escaped_payloads() {
         assert_eq!(percent_decode_data(b"plain").unwrap(), b"plain");
-        assert_eq!(percent_decode_data(b"hello%20world").unwrap(), b"hello world");
+        assert_eq!(
+            percent_decode_data(b"hello%20world").unwrap(),
+            b"hello world"
+        );
         assert!(percent_decode_data(b"bad%2").is_err());
     }
 
     #[test]
     fn project_file_resolution_rejects_absolute_and_traversal_paths() {
-        let root = std::env::temp_dir().join(format!(
-            "fengine-player-path-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("fengine-player-path-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         assert!(resolve_project_file(&root, "../outside.txt").is_none());
@@ -698,15 +683,22 @@ mod tests {
         std::fs::write(root.join("inside.txt"), "safe").unwrap();
         assert_eq!(
             resolve_project_file(&root, "inside.txt").as_deref(),
-            root.canonicalize().ok().map(|p| p.join("inside.txt")).as_deref()
+            root.canonicalize()
+                .ok()
+                .map(|p| p.join("inside.txt"))
+                .as_deref()
         );
         assert!(resolve_project_file(&root, "new/nested/script.luau").is_some());
-        assert!(resolve_project_file(&root, root.join("inside.txt").to_string_lossy().as_ref()).is_none());
+        assert!(
+            resolve_project_file(&root, root.join("inside.txt").to_string_lossy().as_ref())
+                .is_none()
+        );
 
         #[cfg(unix)]
         let symlink_created = std::os::unix::fs::symlink(&outside, root.join("escape")).is_ok();
         #[cfg(windows)]
-        let symlink_created = std::os::windows::fs::symlink_dir(&outside, root.join("escape")).is_ok();
+        let symlink_created =
+            std::os::windows::fs::symlink_dir(&outside, root.join("escape")).is_ok();
         #[cfg(not(any(unix, windows)))]
         let symlink_created = false;
         if symlink_created {
@@ -733,14 +725,23 @@ mod tests {
         let model = root.join("models/model.gltf");
         std::fs::write(&model, b"{}").unwrap();
 
+        assert_eq!(gltf_uri_project_size(&root, &model, "mesh.bin"), Some(6));
         assert_eq!(
-            gltf_uri_project_size(&root, &model, "mesh.bin"),
-            Some(6)
+            gltf_uri_project_size(&root, &model, "../gltf-outside/secret.bin"),
+            None
         );
-        assert_eq!(gltf_uri_project_size(&root, &model, "../gltf-outside/secret.bin"), None);
-        assert_eq!(gltf_uri_project_size(&root, &model, "%2e%2e/gltf-outside/secret.bin"), None);
-        assert_eq!(gltf_uri_project_size(&root, &model, "https://example.test/asset.bin"), None);
-        assert!(gltf_uri_project_size(&root, &model, "data:application/octet-stream;base64,AA==").is_some());
+        assert_eq!(
+            gltf_uri_project_size(&root, &model, "%2e%2e/gltf-outside/secret.bin"),
+            None
+        );
+        assert_eq!(
+            gltf_uri_project_size(&root, &model, "https://example.test/asset.bin"),
+            None
+        );
+        assert!(
+            gltf_uri_project_size(&root, &model, "data:application/octet-stream;base64,AA==")
+                .is_some()
+        );
 
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(outside);
@@ -881,7 +882,9 @@ fn is_safe_asset_rel(rel: &str) -> bool {
         && !rel.contains('\\')
         && !rel.contains(':')
         && !rel.contains('\0')
-        && rel.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+        && rel
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 #[cfg(target_os = "android")]
@@ -918,9 +921,7 @@ fn safe_android_destination(root: &Path, rel: &str) -> Option<PathBuf> {
 /// fall back to walking the asset dirs recursively. Extraction is
 /// skipped per-file when the on-device copy already has identical content.
 #[cfg(target_os = "android")]
-fn extract_android_project(
-    app: &winit::platform::android::activity::AndroidApp,
-) -> PathBuf {
+fn extract_android_project(app: &winit::platform::android::activity::AndroidApp) -> PathBuf {
     use std::ffi::CString;
     use std::io::Read;
 
@@ -965,10 +966,7 @@ fn extract_android_project(
             return None;
         }
         let mut buf = Vec::with_capacity(asset.length());
-        asset
-            .take(max_len as u64 + 1)
-            .read_to_end(&mut buf)
-            .ok()?;
+        asset.take(max_len as u64 + 1).read_to_end(&mut buf).ok()?;
         (buf.len() <= max_len).then_some(buf)
     };
 

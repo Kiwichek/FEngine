@@ -5,7 +5,6 @@ edition.workspace = true
 
 [dependencies]
 fengine-math = { path = "../fengine-math" }
-kinesis = { path = "../kinesis" }
 rapier3d = { workspace = true }
 gltf = { workspace = true }
 slotmap = { workspace = true }
@@ -17,3 +16,5 @@ libc = "0.2"
 image = { workspace = true }
 urlencoding = "2.1"
 base64 = "0.13"
+ozz-glam = { workspace = true }
+ozz-animation-rs = { workspace = true }

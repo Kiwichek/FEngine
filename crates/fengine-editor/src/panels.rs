@@ -3,11 +3,10 @@ use std::path::PathBuf;
 use egui::{Color32, RichText, Ui};
 use fengine_audio::AudioEngine;
 use fengine_core::{clear_engine_logs, snapshot_engine_logs};
-use fengine_math::{Transform, Vec3};
-use fengine_scene::kinesis::{BehaviorPreset, BoneId, KinesisConfig};
+use fengine_math::Transform;
 use fengine_scene::{
     LightComponent, LightKind, MaterialData, MeshKind, MeshRendererComponent, Node, NodeId,
-    PhysicsBodyType, PhysicsComponent, RagdollComponent, SceneWorld, ScriptComponent,
+    PhysicsBodyType, PhysicsComponent, SceneWorld, ScriptComponent,
 };
 use fengine_vfs::{AssetEntry, AssetKind, VfsManager};
 
@@ -317,7 +316,6 @@ pub fn show_inspector(
     world: &mut SceneWorld,
     selected: &mut Option<NodeId>,
     commands: &mut CommandStack,
-    is_playing: bool,
 ) {
     let Some(node_id) = *selected else {
         ui.centered_and_justified(|ui| {
@@ -375,7 +373,11 @@ pub fn show_inspector(
 
             egui::Grid::new("tf_grid").num_columns(4).show(ui, |ui| {
                 ui.label("Position");
-                for val in [&mut tf.translation.x, &mut tf.translation.y, &mut tf.translation.z] {
+                for val in [
+                    &mut tf.translation.x,
+                    &mut tf.translation.y,
+                    &mut tf.translation.z,
+                ] {
                     let r = ui.add(egui::DragValue::new(val).speed(0.05));
                     any_changed |= r.changed();
                     any_drag_started |= r.drag_started();
@@ -454,8 +456,12 @@ pub fn show_inspector(
                     ui.label("Base Color:");
                     ui.color_edit_button_rgba_unmultiplied(&mut edited.material.base_color);
                 });
-                ui.add(egui::Slider::new(&mut edited.material.metallic, 0.0..=1.0).text("Metallic"));
-                ui.add(egui::Slider::new(&mut edited.material.roughness, 0.05..=1.0).text("Roughness"));
+                ui.add(
+                    egui::Slider::new(&mut edited.material.metallic, 0.0..=1.0).text("Metallic"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut edited.material.roughness, 0.05..=1.0).text("Roughness"),
+                );
                 if ui.button("Remove MeshRenderer").clicked() {
                     remove = true;
                 }
@@ -486,7 +492,11 @@ pub fn show_inspector(
                     ui.label("Color:");
                     ui.color_edit_button_rgb(&mut edited.color);
                 });
-                ui.add(egui::DragValue::new(&mut edited.intensity).speed(0.05).prefix("Intensity: "));
+                ui.add(
+                    egui::DragValue::new(&mut edited.intensity)
+                        .speed(0.05)
+                        .prefix("Intensity: "),
+                );
                 if let LightKind::Point { ref mut range } = edited.kind {
                     ui.add(egui::DragValue::new(range).speed(0.1).prefix("Range: "));
                 }
@@ -521,18 +531,42 @@ pub fn show_inspector(
                     egui::ComboBox::from_id_salt("phys_type_cb")
                         .selected_text(format!("{:?}", edited.body_type))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut edited.body_type, PhysicsBodyType::Dynamic, "Dynamic");
-                            ui.selectable_value(&mut edited.body_type, PhysicsBodyType::Static, "Static");
-                            ui.selectable_value(&mut edited.body_type, PhysicsBodyType::Kinematic, "Kinematic");
+                            ui.selectable_value(
+                                &mut edited.body_type,
+                                PhysicsBodyType::Dynamic,
+                                "Dynamic",
+                            );
+                            ui.selectable_value(
+                                &mut edited.body_type,
+                                PhysicsBodyType::Static,
+                                "Static",
+                            );
+                            ui.selectable_value(
+                                &mut edited.body_type,
+                                PhysicsBodyType::Kinematic,
+                                "Kinematic",
+                            );
                         });
                 });
                 ui.add(egui::Slider::new(&mut edited.restitution, 0.0..=1.0).text("Restitution"));
                 ui.add(egui::Slider::new(&mut edited.friction, 0.0..=2.0).text("Friction"));
                 ui.horizontal(|ui| {
                     ui.label("Init Vel:");
-                    ui.add(egui::DragValue::new(&mut edited.initial_velocity.x).speed(0.1).prefix("X:"));
-                    ui.add(egui::DragValue::new(&mut edited.initial_velocity.y).speed(0.1).prefix("Y:"));
-                    ui.add(egui::DragValue::new(&mut edited.initial_velocity.z).speed(0.1).prefix("Z:"));
+                    ui.add(
+                        egui::DragValue::new(&mut edited.initial_velocity.x)
+                            .speed(0.1)
+                            .prefix("X:"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut edited.initial_velocity.y)
+                            .speed(0.1)
+                            .prefix("Y:"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut edited.initial_velocity.z)
+                            .speed(0.1)
+                            .prefix("Z:"),
+                    );
                 });
                 if ui.button("Remove Physics").clicked() {
                     remove = true;
@@ -599,106 +633,12 @@ pub fn show_inspector(
             }
         }
 
-        // Active Ragdoll Component (Kinesis)
-        if let Some(rag) = node.ragdoll.take() {
-            let mut edited = rag.clone();
-            let mut remove = false;
-            ui.collapsing("Kinesis Active Ragdoll", |ui| {
-                if let Some(ch) = world.ragdolls.get(&node_id) {
-                    ui.horizontal(|ui| {
-                        ui.label("Live State:");
-                        ui.label(
-                            RichText::new(ch.state.label())
-                                .strong()
-                                .color(Color32::from_rgb(130, 225, 255)),
-                        );
-                    });
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label("Preset:");
-                    egui::ComboBox::from_id_salt("ragdoll_preset_cb")
-                        .selected_text(format!("{:?}", edited.preset))
-                        .show_ui(ui, |ui| {
-                            for p in [
-                                BehaviorPreset::Normal,
-                                BehaviorPreset::Drunk,
-                                BehaviorPreset::Aggressive,
-                                BehaviorPreset::Injured,
-                                BehaviorPreset::Limp,
-                            ] {
-                                if ui
-                                    .selectable_value(&mut edited.preset, p, format!("{p:?}"))
-                                    .clicked()
-                                {
-                                    let mut cfg = KinesisConfig::default();
-                                    cfg.apply_preset(p);
-                                    edited.muscle_strength = cfg.muscle_strength;
-                                    edited.balance_strength = cfg.balance_strength;
-                                }
-                            }
-                        });
-                });
-
-                ui.add(egui::Slider::new(&mut edited.muscle_strength, 0.0..=2.0).text("Muscle Strength"));
-                ui.add(egui::Slider::new(&mut edited.balance_strength, 0.0..=2.0).text("Balance Strength"));
-                ui.checkbox(&mut edited.grab_enabled, "Grab & Hang Reflex");
-                ui.checkbox(&mut edited.auto_get_up, "Procedural Auto Get-Up");
-
-                if is_playing {
-                    ui.separator();
-                    ui.label(RichText::new("Play Mode Actions (or LMB viewport to shoot):").small());
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Push / Shove").clicked() {
-                            world.shove_ragdoll(Some(node_id), Vec3::new(0.4, 0.0, 1.0), 120.0);
-                        }
-                        if ui.button("Car Hit!").clicked() {
-                            world.car_hit_ragdoll(Some(node_id), Vec3::new(0.0, 0.0, 1.0), 18.0);
-                        }
-                        if ui.button("Shoot Left Knee").clicked() {
-                            world.hit_ragdoll_bone(
-                                Some(node_id),
-                                BoneId::LeftShin,
-                                Vec3::new(0.0, 0.0, 48.0),
-                                None,
-                            );
-                        }
-                        if ui.button("Force Get-Up").clicked() {
-                            world.force_ragdoll_get_up(Some(node_id));
-                        }
-                        if ui.button("Release Grabs").clicked() {
-                            world.release_ragdoll_grabs(Some(node_id));
-                        }
-                    });
-                }
-
-                ui.separator();
-                if ui.button("Remove Active Ragdoll").clicked() {
-                    remove = true;
-                }
-            });
-
-            if remove {
-                commands.push_and_execute(
-                    EditorCommand::SetRagdoll {
-                        node: node_id,
-                        old: Some(rag),
-                        new: None,
-                    },
-                    world,
-                    selected,
-                );
-            } else if edited != rag {
-                if let Some(n) = world.nodes.get_mut(node_id) {
-                    n.ragdoll = Some(edited);
-                }
-                world.sync_ragdoll_config_from_node(node_id);
-            }
-        }
-
         ui.separator();
         ui.menu_button("+ Add Component", |ui| {
-            if world.nodes.get(node_id).is_some_and(|n| n.mesh_renderer.is_none())
+            if world
+                .nodes
+                .get(node_id)
+                .is_some_and(|n| n.mesh_renderer.is_none())
                 && ui.button("Mesh Renderer (Cube)").clicked()
             {
                 commands.push_and_execute(
@@ -715,7 +655,10 @@ pub fn show_inspector(
                 );
                 ui.close();
             }
-            if world.nodes.get(node_id).is_some_and(|n| n.physics.is_none())
+            if world
+                .nodes
+                .get(node_id)
+                .is_some_and(|n| n.physics.is_none())
                 && ui.button("Physics (Rapier3D Box)").clicked()
             {
                 commands.push_and_execute(
@@ -753,20 +696,6 @@ pub fn show_inspector(
                         new: Some(ScriptComponent {
                             path: String::new(),
                         }),
-                    },
-                    world,
-                    selected,
-                );
-                ui.close();
-            }
-            if world.nodes.get(node_id).is_some_and(|n| n.ragdoll.is_none())
-                && ui.button("Kinesis Active Ragdoll").clicked()
-            {
-                commands.push_and_execute(
-                    EditorCommand::SetRagdoll {
-                        node: node_id,
-                        old: None,
-                        new: Some(RagdollComponent::default()),
                     },
                     world,
                     selected,
@@ -824,14 +753,12 @@ pub fn show_asset_browser(
     state: &mut AssetBrowserState,
     vfs: &VfsManager,
 ) -> AssetAction {
-    let current_is_safe = crate::path_safety::safe_project_abs_path(
-        vfs.project_root(),
-        &state.current_dir,
-    )
-    .is_some_and(|path| {
-        std::fs::symlink_metadata(path)
-            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-    });
+    let current_is_safe =
+        crate::path_safety::safe_project_abs_path(vfs.project_root(), &state.current_dir)
+            .is_some_and(|path| {
+                std::fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+            });
     if !current_is_safe {
         state.selected_paths.clear();
         state.pending_delete.clear();
@@ -1134,7 +1061,9 @@ pub fn show_asset_browser(
     // Marquee box selection inside Asset Browser scroll area
     let area_rect = scroll_out.inner_rect;
     let pointer_in_area = ui.rect_contains_pointer(area_rect);
-    if pointer_in_area && ui.input(|i| i.pointer.primary_pressed()) && state.pending_delete.is_empty()
+    if pointer_in_area
+        && ui.input(|i| i.pointer.primary_pressed())
+        && state.pending_delete.is_empty()
     {
         state.box_select_start = ui.input(|i| i.pointer.interact_pos());
     }
@@ -1303,7 +1232,10 @@ pub fn show_message_log(ui: &mut Ui, state: &mut MessageLogState) {
                     _ => (state.show_info, Color32::LIGHT_GRAY),
                 };
                 if show {
-                    ui.colored_label(color, format!("[{}] {}: {}", entry.level, entry.target, entry.message));
+                    ui.colored_label(
+                        color,
+                        format!("[{}] {}: {}", entry.level, entry.target, entry.message),
+                    );
                 }
             }
         });

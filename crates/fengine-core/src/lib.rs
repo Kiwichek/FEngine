@@ -193,7 +193,10 @@ impl<G: GameCallbacks> EngineApp<G> {
         if config.run_scripts_on_start {
             if let Some(ref path) = config.script_path {
                 if let Err(err) = script.load_file(path) {
-                    log::error!("Failed to load initial Luau script {}: {err}", path.display());
+                    log::error!(
+                        "Failed to load initial Luau script {}: {err}",
+                        path.display()
+                    );
                 }
             }
         }
@@ -324,8 +327,11 @@ impl<G: GameCallbacks> ApplicationHandler for EngineApp<G> {
                 if !self.scripts_paused {
                     self.script.update(dt);
                 }
+                // Animation playback is its own scene subsystem. It keeps
+                // running while physics is paused, which is useful for
+                // editor previews and for games that pause simulation only.
+                self.scene.update_animations(dt);
                 if !self.physics_paused {
-                    self.script.apply_kinesis_commands(&mut self.scene);
                     self.scene.step_physics(dt);
                 }
 

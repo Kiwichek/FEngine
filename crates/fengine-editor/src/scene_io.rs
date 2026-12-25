@@ -2,8 +2,9 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use fengine_scene::{SceneSnapshot, SceneWorld};
+use fengine_scene::skeleton::SkeletonComponent;
 use fengine_scene::{LightKind, MeshKind};
+use fengine_scene::{SceneSnapshot, SceneWorld};
 
 const MAX_SCENE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SCENE_NODES: usize = 100_000;
@@ -40,13 +41,17 @@ pub fn load_scene(path: &Path) -> Result<SceneSnapshot, String> {
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut file = options.open(path)
+    let mut file = options
+        .open(path)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
     let opened_metadata = file
         .metadata()
         .map_err(|error| format!("inspect {}: {error}", path.display()))?;
     if !opened_metadata.is_file() || opened_metadata.file_type().is_symlink() {
-        return Err(format!("{} was replaced with a symlink or non-regular file", path.display()));
+        return Err(format!(
+            "{} was replaced with a symlink or non-regular file",
+            path.display()
+        ));
     }
     if opened_metadata.len() > MAX_SCENE_FILE_BYTES {
         return Err(format!(
@@ -95,7 +100,10 @@ pub fn save_scene(world: &SceneWorld, path: &Path) -> Result<(), String> {
         .metadata()
         .map_err(|error| format!("inspect {}: {error}", path.display()))?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(format!("{} is not a regular, non-symlink scene file", path.display()));
+        return Err(format!(
+            "{} is not a regular, non-symlink scene file",
+            path.display()
+        ));
     }
     file.write_all(json.as_bytes())
         .map_err(|error| format!("write {}: {error}", path.display()))
@@ -125,19 +133,28 @@ fn validate_snapshot(snapshot: &SceneSnapshot) -> Result<(), String> {
         for child_id in &node.children {
             edge_count = edge_count.saturating_add(1);
             if !listed_edges.insert((parent_id, *child_id)) {
-                return Err(format!("node {:?} contains duplicate child references", parent_id));
+                return Err(format!(
+                    "node {:?} contains duplicate child references",
+                    parent_id
+                ));
             }
         }
     }
     for (id, node) in snapshot.nodes.iter() {
         if let Some(parent_id) = node.parent {
             if !snapshot.nodes.contains_key(parent_id) {
-                return Err(format!("node {:?} references missing parent {:?}", id, parent_id));
+                return Err(format!(
+                    "node {:?} references missing parent {:?}",
+                    id, parent_id
+                ));
             }
         }
         for child_id in &node.children {
             if !snapshot.nodes.contains_key(*child_id) {
-                return Err(format!("node {:?} references missing child {:?}", id, child_id));
+                return Err(format!(
+                    "node {:?} references missing child {:?}",
+                    id, child_id
+                ));
             }
         }
     }
@@ -158,7 +175,11 @@ fn validate_snapshot(snapshot: &SceneSnapshot) -> Result<(), String> {
             return Err(format!("node {:?} has a non-finite transform", id));
         }
         if let Some(mesh) = &node.mesh_renderer {
-            if mesh.material.base_color.iter().any(|v| !v.is_finite() || v.abs() > 1.0e6)
+            if mesh
+                .material
+                .base_color
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > 1.0e6)
                 || !mesh.material.metallic.is_finite()
                 || !mesh.material.roughness.is_finite()
                 || matches!(&mesh.mesh, MeshKind::Gltf { path, .. } if path.contains('\0'))
@@ -168,7 +189,10 @@ fn validate_snapshot(snapshot: &SceneSnapshot) -> Result<(), String> {
         }
         if let Some(light) = &node.light {
             let invalid_range = matches!(light.kind, LightKind::Point { range } if !range.is_finite() || range.abs() > 1.0e6);
-            if light.color.iter().any(|v| !v.is_finite() || v.abs() > 1.0e6)
+            if light
+                .color
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > 1.0e6)
                 || !light.intensity.is_finite()
                 || light.intensity.abs() > 1.0e6
                 || invalid_range
@@ -187,18 +211,15 @@ fn validate_snapshot(snapshot: &SceneSnapshot) -> Result<(), String> {
                 return Err(format!("node {:?} has invalid physics data", id));
             }
         }
-        if let Some(ragdoll) = &node.ragdoll {
-            if !ragdoll.muscle_strength.is_finite()
-                || !ragdoll.balance_strength.is_finite()
-                || ragdoll.muscle_strength.abs() > 1.0e6
-                || ragdoll.balance_strength.abs() > 1.0e6
-            {
-                return Err(format!("node {:?} has invalid ragdoll data", id));
-            }
+        if let Some(skeleton) = &node.skeleton {
+            validate_skeleton_component(skeleton)?;
         }
         for child_id in &node.children {
             let Some(child) = snapshot.nodes.get(*child_id) else {
-                return Err(format!("node {:?} references missing child {:?}", id, child_id));
+                return Err(format!(
+                    "node {:?} references missing child {:?}",
+                    id, child_id
+                ));
             };
             if child.parent != Some(id) {
                 return Err(format!("child {:?} has inconsistent parent link", child_id));
@@ -206,10 +227,16 @@ fn validate_snapshot(snapshot: &SceneSnapshot) -> Result<(), String> {
         }
         if let Some(parent_id) = node.parent {
             let Some(parent) = snapshot.nodes.get(parent_id) else {
-                return Err(format!("node {:?} references missing parent {:?}", id, parent_id));
+                return Err(format!(
+                    "node {:?} references missing parent {:?}",
+                    id, parent_id
+                ));
             };
             if !listed_edges.contains(&(parent_id, id)) {
-                return Err(format!("node {:?} is absent from its parent's children", id));
+                return Err(format!(
+                    "node {:?} is absent from its parent's children",
+                    id
+                ));
             }
         } else if id != snapshot.root {
             return Err(format!("non-root node {:?} has no parent", id));
@@ -227,6 +254,23 @@ fn validate_snapshot(snapshot: &SceneSnapshot) -> Result<(), String> {
     }
     if visited.len() != snapshot.nodes.len() {
         return Err("scene contains nodes disconnected from the root".to_string());
+    }
+    Ok(())
+}
+
+fn validate_skeleton_component(component: &SkeletonComponent) -> Result<(), String> {
+    if component.skeleton_path.trim().is_empty() || component.skeleton_path.contains('\0') {
+        return Err(format!("skeleton component has an invalid skeleton path"));
+    }
+    if component
+        .animation_path
+        .as_deref()
+        .is_some_and(|path| path.contains('\0'))
+    {
+        return Err("skeleton component has an invalid animation path".to_string());
+    }
+    if !component.playback_speed.is_finite() || !component.start_time.is_finite() {
+        return Err("skeleton component has non-finite playback values".to_string());
     }
     Ok(())
 }
@@ -294,11 +338,15 @@ mod tests {
         disconnected.nodes[child].children = vec![other];
         disconnected.nodes[other].parent = Some(child);
         disconnected.nodes[other].children = vec![child];
-        assert!(validate_snapshot(&disconnected).unwrap_err().contains("disconnected"));
+        assert!(validate_snapshot(&disconnected)
+            .unwrap_err()
+            .contains("disconnected"));
 
         let mut non_finite = world.snapshot();
         non_finite.nodes[child].transform.translation.x = f32::NAN;
-        assert!(validate_snapshot(&non_finite).unwrap_err().contains("non-finite"));
+        assert!(validate_snapshot(&non_finite)
+            .unwrap_err()
+            .contains("non-finite"));
     }
 
     #[test]
@@ -308,7 +356,9 @@ mod tests {
         let mut duplicate = world.snapshot();
         duplicate.nodes[duplicate.root].children.push(child);
         let json = serde_json::to_string(&duplicate).unwrap();
-        assert!(parse_scene_json(&json).unwrap_err().contains("duplicate child"));
+        assert!(parse_scene_json(&json)
+            .unwrap_err()
+            .contains("duplicate child"));
 
         let mut missing_parent = world.snapshot();
         let missing_parent_id = missing_parent
@@ -317,6 +367,8 @@ mod tests {
         missing_parent.nodes.remove(missing_parent_id);
         missing_parent.nodes[child].parent = Some(missing_parent_id);
         let json = serde_json::to_string(&missing_parent).unwrap();
-        assert!(parse_scene_json(&json).unwrap_err().contains("missing parent"));
+        assert!(parse_scene_json(&json)
+            .unwrap_err()
+            .contains("missing parent"));
     }
 }

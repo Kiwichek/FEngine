@@ -99,7 +99,11 @@ impl EditorCamera {
                         move_dir -= Vec3::Y;
                     }
                 });
-                let boost = if ui.input(|i| i.modifiers.shift) { 2.5 } else { 1.0 };
+                let boost = if ui.input(|i| i.modifiers.shift) {
+                    2.5
+                } else {
+                    1.0
+                };
                 if move_dir.length_squared() > 0.0 {
                     self.position += move_dir.normalize() * self.speed * boost * dt;
                 }

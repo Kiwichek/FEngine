@@ -41,13 +41,27 @@ pub fn preflight_gltf_resources(model_path: &Path, project_root: &Path) -> Resul
 
     for item in gltf.document.buffers() {
         if let buffer::Source::Uri(uri) = item.source() {
-            add_uri_size(&model, &allowed_root, uri, "buffer", &mut total, &mut total_image_pixels)?;
+            add_uri_size(
+                &model,
+                &allowed_root,
+                uri,
+                "buffer",
+                &mut total,
+                &mut total_image_pixels,
+            )?;
         }
     }
     for item in gltf.document.images() {
         match item.source() {
             image::Source::Uri { uri, .. } => {
-                add_uri_size(&model, &allowed_root, uri, "image", &mut total, &mut total_image_pixels)?;
+                add_uri_size(
+                    &model,
+                    &allowed_root,
+                    uri,
+                    "image",
+                    &mut total,
+                    &mut total_image_pixels,
+                )?;
             }
             image::Source::View { view, .. } => {
                 let pixels = inspect_image_view(&gltf, &model, &allowed_root, &view)?;
@@ -65,7 +79,10 @@ pub fn preflight_gltf_resources(model_path: &Path, project_root: &Path) -> Resul
 /// Resolves an explicit file-picker selection. Relative paths are still
 /// constrained to the project; absolute selections are allowed and then
 /// canonicalized so callers can grant access to that exact selected model.
-pub fn resolve_editor_model_path(model_path: &Path, project_root: &Path) -> Result<PathBuf, String> {
+pub fn resolve_editor_model_path(
+    model_path: &Path,
+    project_root: &Path,
+) -> Result<PathBuf, String> {
     let root = crate::path_safety::canonical_project_root(project_root)
         .ok_or_else(|| format!("unsafe or missing project root {}", project_root.display()))?;
     let candidate = if model_path.is_absolute() {
@@ -80,7 +97,10 @@ pub fn resolve_editor_model_path(model_path: &Path, project_root: &Path) -> Resu
     let resolved = std::fs::canonicalize(&candidate)
         .map_err(|error| format!("resolve model {}: {error}", candidate.display()))?;
     if !std::fs::metadata(&resolved).is_ok_and(|metadata| metadata.is_file()) {
-        return Err(format!("glTF model is not a regular file: {}", resolved.display()));
+        return Err(format!(
+            "glTF model is not a regular file: {}",
+            resolved.display()
+        ));
     }
     Ok(resolved)
 }
@@ -121,7 +141,10 @@ fn inspect_image_view(
         buffer::Source::Uri(uri) if uri.starts_with("data:") => {
             let size = data_uri_decoded_size(uri)?;
             if size > MAX_GLTF_RESOURCE_BYTES {
-                return Err(format!("glTF image buffer exceeds the {} MiB size limit", MAX_GLTF_RESOURCE_BYTES / (1024 * 1024)));
+                return Err(format!(
+                    "glTF image buffer exceeds the {} MiB size limit",
+                    MAX_GLTF_RESOURCE_BYTES / (1024 * 1024)
+                ));
             }
             let bytes = decode_data_uri(uri)?;
             image_view_pixels(&bytes, view)
@@ -149,7 +172,10 @@ fn image_view_pixels(data: &[u8], view: &gltf::buffer::View<'_>) -> Result<u64, 
 /// Resolves scene references to a canonical regular model under the active
 /// project root. Absolute scene paths are allowed only when they canonicalize
 /// inside that root; portable relative forward-slash paths work on Windows.
-pub fn resolve_project_model_path(model_path: &Path, project_root: &Path) -> Result<(PathBuf, PathBuf), String> {
+pub fn resolve_project_model_path(
+    model_path: &Path,
+    project_root: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
     let allowed_root = crate::path_safety::canonical_project_root(project_root)
         .ok_or_else(|| format!("unsafe or missing project root {}", project_root.display()))?;
     let candidate = if model_path.is_absolute() {
@@ -167,7 +193,10 @@ pub fn resolve_project_model_path(model_path: &Path, project_root: &Path) -> Res
     let metadata = std::fs::metadata(&model)
         .map_err(|error| format!("inspect model {}: {error}", model.display()))?;
     if !model.starts_with(&allowed_root) || !metadata.is_file() {
-        return Err(format!("glTF model is outside the project or not a regular file: {}", model.display()));
+        return Err(format!(
+            "glTF model is outside the project or not a regular file: {}",
+            model.display()
+        ));
     }
     Ok((model, allowed_root))
 }
@@ -202,12 +231,18 @@ fn add_uri_size(
         let metadata = std::fs::metadata(&path)
             .map_err(|error| format!("inspect glTF {kind} {}: {error}", path.display()))?;
         if !metadata.is_file() {
-            return Err(format!("glTF {kind} is not a regular file: {}", path.display()));
+            return Err(format!(
+                "glTF {kind} is not a regular file: {}",
+                path.display()
+            ));
         }
         let resource_size = metadata.len();
         if kind == "image" {
             if resource_size > MAX_GLTF_RESOURCE_BYTES {
-                return Err(format!("glTF image exceeds the {} MiB size limit", MAX_GLTF_RESOURCE_BYTES / (1024 * 1024)));
+                return Err(format!(
+                    "glTF image exceeds the {} MiB size limit",
+                    MAX_GLTF_RESOURCE_BYTES / (1024 * 1024)
+                ));
             }
             let bytes = read_regular_file_bounded(&path, MAX_GLTF_RESOURCE_BYTES)
                 .map_err(|error| format!("read glTF image {}: {error}", path.display()))?;
@@ -240,7 +275,9 @@ fn resolve_resource_path(
     uri: &str,
     kind: &str,
 ) -> Result<PathBuf, String> {
-    let model_dir = model.parent().ok_or_else(|| "glTF model has no parent directory".to_string())?;
+    let model_dir = model
+        .parent()
+        .ok_or_else(|| "glTF model has no parent directory".to_string())?;
     let file_uri_path = uri
         .strip_prefix("file://")
         .or_else(|| uri.strip_prefix("file:"));
@@ -263,7 +300,10 @@ fn resolve_resource_path(
     let path = std::fs::canonicalize(&candidate)
         .map_err(|error| format!("resolve glTF {kind} {}: {error}", candidate.display()))?;
     if !path.starts_with(allowed_root) {
-        return Err(format!("glTF {kind} escapes its project root: {}", path.display()));
+        return Err(format!(
+            "glTF {kind} escapes its project root: {}",
+            path.display()
+        ));
     }
     Ok(path)
 }
@@ -330,8 +370,12 @@ fn percent_decode_bytes(value: &[u8]) -> Result<Vec<u8>, String> {
     let mut i = 0;
     while i < value.len() {
         if value[i] == b'%' {
-            let high = *value.get(i + 1).ok_or_else(|| "truncated percent escape".to_string())?;
-            let low = *value.get(i + 2).ok_or_else(|| "truncated percent escape".to_string())?;
+            let high = *value
+                .get(i + 1)
+                .ok_or_else(|| "truncated percent escape".to_string())?;
+            let low = *value
+                .get(i + 2)
+                .ok_or_else(|| "truncated percent escape".to_string())?;
             decoded.push((hex_digit(high)? << 4) | hex_digit(low)?);
             i += 3;
         } else {
@@ -464,13 +508,28 @@ fn image_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         if matches!(
             marker,
-            0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf
+            0xc0 | 0xc1
+                | 0xc2
+                | 0xc3
+                | 0xc5
+                | 0xc6
+                | 0xc7
+                | 0xc9
+                | 0xca
+                | 0xcb
+                | 0xcd
+                | 0xce
+                | 0xcf
         ) {
             if length < 7 {
                 return None;
             }
-            let height = u32::from(u16::from_be_bytes(bytes.get(i + 3..i + 5)?.try_into().ok()?));
-            let width = u32::from(u16::from_be_bytes(bytes.get(i + 5..i + 7)?.try_into().ok()?));
+            let height = u32::from(u16::from_be_bytes(
+                bytes.get(i + 3..i + 5)?.try_into().ok()?,
+            ));
+            let width = u32::from(u16::from_be_bytes(
+                bytes.get(i + 5..i + 7)?.try_into().ok()?,
+            ));
             return Some((width, height));
         }
         i = segment_end;
@@ -595,7 +654,10 @@ mod tests {
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(decode_base64("YWJjZGVmZ2g=").unwrap(), b"abcdefgh");
         assert!(decode_base64("ab==").is_err());
-        assert_eq!(percent_decode("assets/my%20model.gltf").unwrap(), "assets/my model.gltf");
+        assert_eq!(
+            percent_decode("assets/my%20model.gltf").unwrap(),
+            "assets/my model.gltf"
+        );
     }
 
     #[test]
@@ -661,8 +723,8 @@ mod tests {
 
         // SOI, baseline SOF0 marker, segment length, precision, height, width.
         let jpeg = [
-            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x03, 0x00, 0x04,
-            0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x03, 0x00, 0x04, 0x03, 0x01, 0x11,
+            0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
         ];
         assert_eq!(image_header_dimensions(&jpeg), Some((4, 3)));
     }
@@ -702,7 +764,8 @@ mod tests {
         std::fs::create_dir_all(model.parent().unwrap()).unwrap();
         std::fs::write(&model, r#"{"asset":{"version":"2.0"}}"#).unwrap();
 
-        let (resolved, root) = resolve_project_model_path(Path::new("assets/models/ship.gltf"), &project).unwrap();
+        let (resolved, root) =
+            resolve_project_model_path(Path::new("assets/models/ship.gltf"), &project).unwrap();
         assert_eq!(resolved, std::fs::canonicalize(model).unwrap());
         assert!(resolved.starts_with(root));
         assert!(preflight_gltf_resources(Path::new("assets/models/ship.gltf"), &project).is_ok());

@@ -8,7 +8,7 @@ authoritative license texts ship inside each crate directory
 (`LICENSE`, `LICENSE-*`, `COPYING`, `UNLICENSE`, etc.) and prevail over
 this summary in case of any discrepancy.
 
-Total vendored crates: 515
+Total vendored crates: 530
 
 | Crate | Version | License (SPDX expression) |
 |---|---|---|
@@ -52,6 +52,7 @@ Total vendored crates: 515
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
 | base64 | 0.13.1 | MIT/Apache-2.0 |
+| bimap | 0.6.3 | Apache-2.0/MIT |
 | bindgen | 0.72.1 | BSD-3-Clause |
 | bit-set | 0.8.0 | Apache-2.0 OR MIT |
 | bit-vec | 0.8.0 | Apache-2.0 OR MIT |
@@ -66,6 +67,8 @@ Total vendored crates: 515
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
 | bytemuck_derive | 1.12.1 | Zlib OR Apache-2.0 OR MIT |
+| bytecheck | 0.8.3 | MIT |
+| bytecheck_derive | 0.8.3 | MIT |
 | byteorder | 1.5.0 | Unlicense OR MIT |
 | byteorder-lite | 0.1.0 | Unlicense OR MIT |
 | bytes | 1.12.2 | MIT |
@@ -174,6 +177,7 @@ Total vendored crates: 515
 | glam | 0.30.10 | MIT OR Apache-2.0 |
 | glob | 0.3.4 | MIT OR Apache-2.0 |
 | gltf | 1.4.1 | MIT OR Apache-2.0 |
+| glam-ext | 0.3.2 | MIT OR Apache-2.0 |
 | gltf-derive | 1.4.1 | MIT OR Apache-2.0 |
 | gltf-json | 1.4.1 | MIT OR Apache-2.0 |
 | half | 2.7.1 | MIT OR Apache-2.0 |
@@ -268,6 +272,15 @@ Total vendored crates: 515
 | objc | 0.2.7 | MIT |
 | objc-sys | 0.3.5 | MIT |
 | objc2 | 0.6.5 | MIT |
+| ozz-animation-rs | 0.11.0 | MPL-2.0 |
+| ptr_meta | 0.3.2 | MIT OR Apache-2.0 |
+| ptr_meta_derive | 0.3.2 | MIT OR Apache-2.0 |
+| rancor | 0.1.3 | MIT OR Apache-2.0 |
+| rend | 0.5.4 | MIT OR Apache-2.0 |
+| rkyv | 0.8.18 | MIT |
+| rkyv_derive | 0.8.18 | MIT |
+| static_assertions | 1.1.0 | MIT OR Apache-2.0 |
+| tinyvec | 1.13.3 | MIT OR Apache-2.0 |
 | objc2 | 0.5.3 | MIT |
 | objc2-app-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-app-kit | 0.2.2 | MIT |

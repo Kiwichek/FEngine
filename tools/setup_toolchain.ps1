@@ -38,6 +38,10 @@ if (-not (Test-Path $rustc)) {
 }
 & (Join-Path $env:CARGO_HOME 'bin\rustup.exe') target add aarch64-linux-android x86_64-linux-android
 Write-Host "  rustup target add exit=$LASTEXITCODE"
+& (Join-Path $env:CARGO_HOME 'bin\rustup.exe') toolchain install nightly-2025-10-14 --profile minimal
+& (Join-Path $env:CARGO_HOME 'bin\rustup.exe') component add rustfmt --toolchain nightly-2025-10-14
+& (Join-Path $env:CARGO_HOME 'bin\rustup.exe') target add x86_64-pc-windows-gnu --toolchain nightly-2025-10-14
+Write-Host "  pinned nightly toolchain ready for ozz-animation-rs"
 & $rustc --version
 Step-Done 'rust'
 

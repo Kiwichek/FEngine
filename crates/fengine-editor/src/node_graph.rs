@@ -93,12 +93,7 @@ impl SnarlViewer<GraphNode> for MaterialGraphViewer {
         true
     }
 
-    fn show_graph_menu(
-        &mut self,
-        pos: Pos2,
-        ui: &mut Ui,
-        snarl: &mut Snarl<GraphNode>,
-    ) {
+    fn show_graph_menu(&mut self, pos: Pos2, ui: &mut Ui, snarl: &mut Snarl<GraphNode>) {
         if ui.button("Add Color").clicked() {
             snarl.insert_node(pos, GraphNode::Color([0.8, 0.3, 0.2, 1.0]));
             ui.close();
@@ -120,16 +115,31 @@ impl SnarlViewer<GraphNode> for MaterialGraphViewer {
 
 pub fn create_default_snarl() -> Snarl<GraphNode> {
     let mut snarl = Snarl::new();
-    let color = snarl.insert_node(Pos2::new(60.0, 60.0), GraphNode::Color([0.25, 0.65, 0.95, 1.0]));
+    let color = snarl.insert_node(
+        Pos2::new(60.0, 60.0),
+        GraphNode::Color([0.25, 0.65, 0.95, 1.0]),
+    );
     let rough = snarl.insert_node(Pos2::new(60.0, 170.0), GraphNode::Scalar(0.35));
     let out = snarl.insert_node(Pos2::new(300.0, 90.0), GraphNode::PbrMaterialOutput);
     snarl.connect(
-        egui_snarl::OutPinId { node: color, output: 0 },
-        egui_snarl::InPinId { node: out, input: 0 },
+        egui_snarl::OutPinId {
+            node: color,
+            output: 0,
+        },
+        egui_snarl::InPinId {
+            node: out,
+            input: 0,
+        },
     );
     snarl.connect(
-        egui_snarl::OutPinId { node: rough, output: 0 },
-        egui_snarl::InPinId { node: out, input: 2 },
+        egui_snarl::OutPinId {
+            node: rough,
+            output: 0,
+        },
+        egui_snarl::InPinId {
+            node: out,
+            input: 2,
+        },
     );
     snarl
 }

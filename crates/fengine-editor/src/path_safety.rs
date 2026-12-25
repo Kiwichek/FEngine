@@ -111,15 +111,20 @@ pub fn safe_project_regular_file(root: &Path, candidate: &Path) -> Option<PathBu
     }
     let canonical_root = canonical_project_root(root)?;
     let canonical_path = std::fs::canonicalize(&path).ok()?;
-    (canonical_path.starts_with(canonical_root) && canonical_path.is_file()).then_some(canonical_path)
+    (canonical_path.starts_with(canonical_root) && canonical_path.is_file())
+        .then_some(canonical_path)
 }
 
 /// Opens and reads a project file without following a replacement symlink at
 /// the final path component. This closes the check-then-open gap for common
 /// file-replacement attacks such as script hot reload.
-pub fn read_project_regular_file(root: &Path, candidate: &Path) -> std::io::Result<(PathBuf, String)> {
-    let path = safe_project_regular_file(root, candidate)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project file"))?;
+pub fn read_project_regular_file(
+    root: &Path,
+    candidate: &Path,
+) -> std::io::Result<(PathBuf, String)> {
+    let path = safe_project_regular_file(root, candidate).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project file")
+    })?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -160,9 +165,14 @@ pub fn read_project_regular_file(root: &Path, candidate: &Path) -> std::io::Resu
     Ok((path, contents))
 }
 
-pub fn write_project_regular_file(root: &Path, candidate: &Path, contents: &[u8]) -> std::io::Result<PathBuf> {
-    let path = safe_project_abs_path(root, candidate)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project file"))?;
+pub fn write_project_regular_file(
+    root: &Path,
+    candidate: &Path,
+    contents: &[u8],
+) -> std::io::Result<PathBuf> {
+    let path = safe_project_abs_path(root, candidate).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project file")
+    })?;
     let metadata = std::fs::symlink_metadata(&path)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(std::io::Error::new(
@@ -185,67 +195,123 @@ pub fn write_project_regular_file(root: &Path, candidate: &Path, contents: &[u8]
     }
     let mut file = options.open(&path)?;
     if file.metadata()?.file_type().is_symlink() {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "project file changed to a symlink"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "project file changed to a symlink",
+        ));
     }
     use std::io::Write;
     file.write_all(contents)?;
     Ok(path)
 }
 
-pub fn create_project_directory(root: &Path, current_dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+pub fn create_project_directory(
+    root: &Path,
+    current_dir: &Path,
+    name: &str,
+) -> std::io::Result<PathBuf> {
     if !safe_file_name_component(name) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe file name"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe file name",
+        ));
     }
-    let current = safe_project_abs_path(root, current_dir)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project directory"))?;
+    let current = safe_project_abs_path(root, current_dir).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe project directory",
+        )
+    })?;
     if !std::fs::metadata(&current)?.is_dir() {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotADirectory, "project directory no longer exists"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "project directory no longer exists",
+        ));
     }
     let target = current.join(name);
     if safe_project_abs_path(root, &target).is_none() {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project path"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe project path",
+        ));
     }
     std::fs::create_dir(&target)?;
     Ok(target)
 }
 
-pub fn create_project_file(root: &Path, current_dir: &Path, name: &str, content: &[u8]) -> std::io::Result<PathBuf> {
+pub fn create_project_file(
+    root: &Path,
+    current_dir: &Path,
+    name: &str,
+    content: &[u8],
+) -> std::io::Result<PathBuf> {
     if !safe_file_name_component(name) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe file name"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe file name",
+        ));
     }
-    let current = safe_project_abs_path(root, current_dir)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project directory"))?;
+    let current = safe_project_abs_path(root, current_dir).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe project directory",
+        )
+    })?;
     if !std::fs::metadata(&current)?.is_dir() {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotADirectory, "project directory no longer exists"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "project directory no longer exists",
+        ));
     }
     let target = current.join(name);
     if safe_project_abs_path(root, &target).is_none() {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project path"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe project path",
+        ));
     }
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)?;
     file.write_all(content)?;
     Ok(target)
 }
 
-pub fn delete_project_entry(root: &Path, candidate: &Path, expected_dir: bool) -> std::io::Result<()> {
-    let target = safe_project_abs_path(root, candidate)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project path"))?;
-    let canonical_root = canonical_project_root(root)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project root"))?;
+pub fn delete_project_entry(
+    root: &Path,
+    candidate: &Path,
+    expected_dir: bool,
+) -> std::io::Result<()> {
+    let target = safe_project_abs_path(root, candidate).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project path")
+    })?;
+    let canonical_root = canonical_project_root(root).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe project root")
+    })?;
     if target == canonical_root {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "refusing to delete project root"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to delete project root",
+        ));
     }
     let metadata = std::fs::symlink_metadata(&target)?;
     if metadata.file_type().is_symlink() || metadata.is_dir() != expected_dir {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "asset type changed since scan"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "asset type changed since scan",
+        ));
     }
     if expected_dir {
         std::fs::remove_dir_all(target)
     } else if metadata.is_file() {
         std::fs::remove_file(target)
     } else {
-        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "refusing to delete special file"))
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to delete special file",
+        ))
     }
 }
 
@@ -258,10 +324,9 @@ pub fn safe_file_name_component(name: &str) -> bool {
         || name == ".."
         || name.ends_with('.')
         || name.ends_with(' ')
-        || name.chars().any(|c| {
-            c.is_control()
-                || !(c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
-        })
+        || name
+            .chars()
+            .any(|c| c.is_control() || !(c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')))
     {
         return false;
     }
@@ -271,10 +336,12 @@ pub fn safe_file_name_component(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix)
-                .is_some_and(|suffix| {
-                    matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-                })
+            stem.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
         })
     {
         return false;
@@ -316,8 +383,18 @@ mod tests {
     fn relative_paths_reject_traversal_and_windows_streams() {
         assert!(relative_path("scenes/main.json").is_some());
         assert!(relative_path(r"scenes\main.json").is_some());
-        for unsafe_path in ["", "../outside", r"scenes\..\outside", "/outside", "C:/outside", "asset.json:stream"] {
-            assert!(relative_path(unsafe_path).is_none(), "accepted {unsafe_path:?}");
+        for unsafe_path in [
+            "",
+            "../outside",
+            r"scenes\..\outside",
+            "/outside",
+            "C:/outside",
+            "asset.json:stream",
+        ] {
+            assert!(
+                relative_path(unsafe_path).is_none(),
+                "accepted {unsafe_path:?}"
+            );
         }
     }
 
@@ -557,8 +634,21 @@ mod tests {
         for safe in ["My Game", "scene_01.fscene.json", "Игра-2"] {
             assert!(safe_file_name_component(safe), "rejected {safe:?}");
         }
-        for unsafe_name in ["", ".", "..", "../outside", "name\\other", "x\"; code", "NUL.luau", "name.", " name"] {
-            assert!(!safe_file_name_component(unsafe_name), "accepted {unsafe_name:?}");
+        for unsafe_name in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "name\\other",
+            "x\"; code",
+            "NUL.luau",
+            "name.",
+            " name",
+        ] {
+            assert!(
+                !safe_file_name_component(unsafe_name),
+                "accepted {unsafe_name:?}"
+            );
         }
     }
 }

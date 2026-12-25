@@ -16,11 +16,12 @@ use egui_snarl::Snarl;
 use fengine_core::{init_engine_logger, EngineConfig, EngineContext, GameCallbacks};
 use fengine_math::{Transform, Vec3};
 use fengine_rhi::{DebugLineList, SceneDrawItem, SceneFrameDrawData, SceneMeshUpload, SceneVertex};
-use fengine_scene::kinesis::BehaviorPreset;
-use fengine_scene::mesh::{create_cube, create_plane, create_uv_sphere, load_gltf_meshes, MeshData};
+use fengine_scene::mesh::{
+    create_cube, create_plane, create_uv_sphere, load_gltf_meshes, MeshData,
+};
 use fengine_scene::{
     LightComponent, LightKind, MaterialData, MeshKind, MeshRendererComponent, Node, NodeId,
-    PhysicsBodyType, PhysicsComponent, RagdollComponent, SceneSnapshot, SceneWorld,
+    PhysicsBodyType, PhysicsComponent, SceneSnapshot, SceneWorld,
 };
 use fengine_vfs::project::{FEngineProject, PROJECT_FILE_NAME};
 use fengine_vfs::{HotReloadWatcher, VfsManager};
@@ -152,24 +153,34 @@ impl MeshCache {
                 mesh_index.hash(&mut h);
                 let key = (h.finish() & 0x7FFF_FFFF_FFFF_FFFF).max(100);
                 if !self.cpu_meshes.contains_key(&key) {
-                    let (resolved_path, is_external) = match crate::gltf_safety::resolve_project_model_path(
-                        Path::new(path),
-                        project_root,
-                    ) {
-                        Ok((resolved, _)) => (resolved, false),
-                        Err(project_error) => match crate::gltf_safety::resolve_editor_model_path(
+                    let (resolved_path, is_external) =
+                        match crate::gltf_safety::resolve_project_model_path(
                             Path::new(path),
                             project_root,
                         ) {
-                            Ok(resolved) if trusted_external_models.contains(&resolved) => (resolved, true),
-                            _ => {
-                                log::error!("Refusing unsafe glTF mesh {path}: {project_error}");
-                                return 1;
+                            Ok((resolved, _)) => (resolved, false),
+                            Err(project_error) => {
+                                match crate::gltf_safety::resolve_editor_model_path(
+                                    Path::new(path),
+                                    project_root,
+                                ) {
+                                    Ok(resolved) if trusted_external_models.contains(&resolved) => {
+                                        (resolved, true)
+                                    }
+                                    _ => {
+                                        log::error!(
+                                            "Refusing unsafe glTF mesh {path}: {project_error}"
+                                        );
+                                        return 1;
+                                    }
+                                }
                             }
-                        },
-                    };
+                        };
                     let preflight = if is_external {
-                        crate::gltf_safety::preflight_gltf_editor_model(&resolved_path, project_root)
+                        crate::gltf_safety::preflight_gltf_editor_model(
+                            &resolved_path,
+                            project_root,
+                        )
                     } else {
                         crate::gltf_safety::preflight_gltf_resources(&resolved_path, project_root)
                     };
@@ -261,7 +272,6 @@ struct FEngineEditor {
     show_grid: bool,
     show_trajectory: bool,
     show_lights: bool,
-    show_kinesis_debug: bool,
     viewport_menu_pos: Option<egui::Pos2>,
     cached_trajectory: Vec<DebugLineList>,
     cached_trajectory_hash: u64,
@@ -292,10 +302,8 @@ struct FEngineEditor {
 impl FEngineEditor {
     fn new(project_root: PathBuf) -> Self {
         let hot_reload_enabled = true;
-        let (watcher, hot_reload_error) = Self::create_hot_reload_watcher(
-            &project_root,
-            hot_reload_enabled,
-        );
+        let (watcher, hot_reload_error) =
+            Self::create_hot_reload_watcher(&project_root, hot_reload_enabled);
         let default_parent = project_root
             .parent()
             .map(PathBuf::from)
@@ -314,7 +322,6 @@ impl FEngineEditor {
             show_grid: true,
             show_trajectory: true,
             show_lights: true,
-            show_kinesis_debug: true,
             viewport_menu_pos: None,
             cached_trajectory: Vec::new(),
             cached_trajectory_hash: 0,
@@ -361,10 +368,8 @@ impl FEngineEditor {
     }
 
     fn refresh_hot_reload_watcher(&mut self) {
-        let (watcher, error) = Self::create_hot_reload_watcher(
-            &self.watcher_root,
-            self.hot_reload_enabled,
-        );
+        let (watcher, error) =
+            Self::create_hot_reload_watcher(&self.watcher_root, self.hot_reload_enabled);
         self.watcher = watcher;
         self.hot_reload_error = error;
     }
@@ -466,122 +471,6 @@ impl FEngineEditor {
 
         world.rebuild_physics();
         *selected = Some(cube);
-    }
-
-    fn setup_kinesis_arena(world: &mut SceneWorld, selected: &mut Option<NodeId>) {
-        // Large ground plane
-        let ground = world.spawn_node("ArenaGround", None);
-        if let Some(n) = world.nodes.get_mut(ground) {
-            n.transform.scale = Vec3::new(4.0, 1.0, 4.0);
-            n.mesh_renderer = Some(MeshRendererComponent {
-                mesh: MeshKind::Plane,
-                material: MaterialData {
-                    base_color: [0.25, 0.28, 0.32, 1.0],
-                    metallic: 0.05,
-                    roughness: 0.9,
-                },
-            });
-            n.physics = Some(PhysicsComponent {
-                body_type: PhysicsBodyType::Static,
-                half_extents: Vec3::new(5.0, 0.05, 5.0),
-                restitution: 0.1,
-                friction: 1.0,
-                ..Default::default()
-            });
-        }
-
-        // Sunlight
-        let sun = world.spawn_node("SunLight", None);
-        if let Some(n) = world.nodes.get_mut(sun) {
-            n.transform.translation = Vec3::new(4.0, 6.0, 4.0);
-            n.transform.rotation =
-                fengine_math::Quat::from_euler(fengine_math::EulerRot::YXZ, 0.5, -0.9, 0.0);
-            n.light = Some(LightComponent {
-                kind: LightKind::Directional,
-                color: [1.0, 0.97, 0.92],
-                intensity: 1.6,
-            });
-        }
-
-        // Grab handrail bar right beside the primary character's right arm
-        let rail = world.spawn_node("GrabHandrail", None);
-        if let Some(n) = world.nodes.get_mut(rail) {
-            n.transform.translation = Vec3::new(0.62, 1.48, 0.0);
-            n.transform.scale = Vec3::new(0.14, 0.14, 3.2);
-            n.mesh_renderer = Some(MeshRendererComponent {
-                mesh: MeshKind::Cube,
-                material: MaterialData {
-                    base_color: [0.95, 0.78, 0.18, 1.0],
-                    metallic: 0.6,
-                    roughness: 0.3,
-                },
-            });
-            n.physics = Some(PhysicsComponent {
-                body_type: PhysicsBodyType::Static,
-                half_extents: Vec3::splat(0.5),
-                restitution: 0.1,
-                friction: 1.0,
-                ..Default::default()
-            });
-        }
-
-        // Stair steps + elevated drop ledge behind the character
-        for (idx, (y, z, sy, sz, name)) in [
-            (0.15, 2.0, 0.30, 0.55, "StairStep_1"),
-            (0.45, 2.55, 0.30, 0.55, "StairStep_2"),
-            (0.75, 3.10, 0.30, 0.55, "StairStep_3"),
-            (1.10, 4.10, 0.40, 1.50, "ElevatedLedge"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let _ = idx;
-            let step = world.spawn_node(name, None);
-            if let Some(n) = world.nodes.get_mut(step) {
-                n.transform.translation = Vec3::new(0.0, y, z);
-                n.transform.scale = Vec3::new(3.2, sy, sz);
-                n.mesh_renderer = Some(MeshRendererComponent {
-                    mesh: MeshKind::Cube,
-                    material: MaterialData {
-                        base_color: [0.42, 0.45, 0.50, 1.0],
-                        metallic: 0.1,
-                        roughness: 0.8,
-                    },
-                });
-                n.physics = Some(PhysicsComponent {
-                    body_type: PhysicsBodyType::Static,
-                    half_extents: Vec3::splat(0.5),
-                    restitution: 0.1,
-                    friction: 0.9,
-                    ..Default::default()
-                });
-            }
-        }
-
-        // Primary Normal active ragdoll standing next to the grab rail
-        let actor = world.spawn_node("KinesisActor", None);
-        if let Some(n) = world.nodes.get_mut(actor) {
-            n.transform.translation = Vec3::new(0.0, 0.02, 0.0);
-            n.ragdoll = Some(RagdollComponent::default());
-        }
-
-        // Secondary Drunk active ragdoll to test stumble & gait
-        let drunk = world.spawn_node("DrunkActor", None);
-        if let Some(n) = world.nodes.get_mut(drunk) {
-            n.transform.translation = Vec3::new(-2.2, 0.02, -0.4);
-            let mut cfg = fengine_scene::kinesis::KinesisConfig::default();
-            cfg.apply_preset(BehaviorPreset::Drunk);
-            n.ragdoll = Some(RagdollComponent {
-                preset: BehaviorPreset::Drunk,
-                muscle_strength: cfg.muscle_strength,
-                balance_strength: cfg.balance_strength,
-                grab_enabled: true,
-                auto_get_up: true,
-            });
-        }
-
-        world.rebuild_physics();
-        *selected = Some(actor);
     }
 
     fn toggle_play(&mut self, engine: &mut EngineContext<'_>) {
@@ -693,11 +582,17 @@ impl FEngineEditor {
             return;
         };
         let Some(root_dir) = path_safety::canonical_project_root(&raw_root_dir) else {
-            log::error!("Refusing project with an unsafe or missing root: {}", raw_root_dir.display());
+            log::error!(
+                "Refusing project with an unsafe or missing root: {}",
+                raw_root_dir.display()
+            );
             return;
         };
         let Some(manifest_name) = fproj_path.file_name() else {
-            log::error!("Project manifest has no file name: {}", fproj_path.display());
+            log::error!(
+                "Project manifest has no file name: {}",
+                fproj_path.display()
+            );
             return;
         };
         if manifest_name != std::ffi::OsStr::new(PROJECT_FILE_NAME) {
@@ -705,20 +600,24 @@ impl FEngineEditor {
             return;
         }
         let safe_manifest_candidate = root_dir.join(manifest_name);
-        let (safe_fproj_path, manifest_json) = match path_safety::read_project_regular_file(
-            &root_dir,
-            &safe_manifest_candidate,
-        ) {
-            Ok(value) => value,
-            Err(err) => {
-                log::error!("Refusing unsafe project manifest {}: {err}", fproj_path.display());
-                return;
-            }
-        };
+        let (safe_fproj_path, manifest_json) =
+            match path_safety::read_project_regular_file(&root_dir, &safe_manifest_candidate) {
+                Ok(value) => value,
+                Err(err) => {
+                    log::error!(
+                        "Refusing unsafe project manifest {}: {err}",
+                        fproj_path.display()
+                    );
+                    return;
+                }
+            };
         let manifest: FEngineProject = match serde_json::from_str(&manifest_json) {
             Ok(m) => m,
             Err(err) => {
-                log::error!("Failed to parse project {}: {err}", safe_fproj_path.display());
+                log::error!(
+                    "Failed to parse project {}: {err}",
+                    safe_fproj_path.display()
+                );
                 return;
             }
         };
@@ -740,7 +639,10 @@ impl FEngineEditor {
         ) {
             Some(path) => path,
             None => {
-                log::error!("Project default scene path is unsafe: {}", manifest.default_scene);
+                log::error!(
+                    "Project default scene path is unsafe: {}",
+                    manifest.default_scene
+                );
                 return;
             }
         };
@@ -750,7 +652,10 @@ impl FEngineEditor {
         ) {
             Some(path) => path,
             None => {
-                log::error!("Project entry script path is unsafe: {}", manifest.entry_script);
+                log::error!(
+                    "Project entry script path is unsafe: {}",
+                    manifest.entry_script
+                );
                 return;
             }
         };
@@ -758,7 +663,10 @@ impl FEngineEditor {
             match scene_io::load_scene(&scene_path) {
                 Ok(snapshot) => Some(snapshot),
                 Err(error) => {
-                    log::error!("Failed to load project scene {}: {error}", scene_path.display());
+                    log::error!(
+                        "Failed to load project scene {}: {error}",
+                        scene_path.display()
+                    );
                     return;
                 }
             }
@@ -787,18 +695,30 @@ impl FEngineEditor {
         if script_path.exists() {
             match path_safety::read_project_regular_file(&root_dir, &script_path) {
                 Ok((safe_path, source)) => {
-                    if let Err(err) = script.load_source(&source, safe_path.to_string_lossy().as_ref()) {
-                        log::error!("Failed to load project script {}: {err}", safe_path.display());
+                    if let Err(err) =
+                        script.load_source(&source, safe_path.to_string_lossy().as_ref())
+                    {
+                        log::error!(
+                            "Failed to load project script {}: {err}",
+                            safe_path.display()
+                        );
                     }
                 }
-                Err(err) => log::error!("Refusing unsafe project script {}: {err}", script_path.display()),
+                Err(err) => log::error!(
+                    "Refusing unsafe project script {}: {err}",
+                    script_path.display()
+                ),
             }
         }
 
         FEngineProject::save_recent_project(&safe_fproj_path);
         self.recent_project = Some(safe_fproj_path.clone());
         self.show_project_hub = false;
-        log::info!("Opened project '{}' ({})", manifest.name, root_dir.display());
+        log::info!(
+            "Opened project '{}' ({})",
+            manifest.name,
+            root_dir.display()
+        );
         self.active_project = Some(ActiveProject {
             manifest,
             root_dir,
@@ -840,16 +760,10 @@ mod tests {
 
     #[test]
     fn hot_reload_status_reflects_toggle_and_watcher_state() {
-        assert_eq!(
-            hot_reload_status(false, false),
-            HotReloadStatus::Disabled
-        );
+        assert_eq!(hot_reload_status(false, false), HotReloadStatus::Disabled);
         assert_eq!(hot_reload_status(false, true), HotReloadStatus::Disabled);
         assert_eq!(hot_reload_status(true, true), HotReloadStatus::Active);
-        assert_eq!(
-            hot_reload_status(true, false),
-            HotReloadStatus::Unavailable
-        );
+        assert_eq!(hot_reload_status(true, false), HotReloadStatus::Unavailable);
     }
 
     #[test]
@@ -891,7 +805,6 @@ impl<'a, 'b> TabViewer for EditorTabViewer<'a, 'b> {
                     self.engine.scene,
                     &mut self.editor.selected_node,
                     &mut self.editor.commands,
-                    self.editor.play_state == PlayState::Playing,
                 );
             }
             EditorTab::AssetBrowser => {
@@ -915,7 +828,9 @@ impl<'a, 'b> TabViewer for EditorTabViewer<'a, 'b> {
                             }
                         };
                         if !resolved_path.starts_with(self.editor.vfs.project_root()) {
-                            self.editor.trusted_external_models.insert(resolved_path.clone());
+                            self.editor
+                                .trusted_external_models
+                                .insert(resolved_path.clone());
                         }
                         match self.engine.scene.import_gltf_hierarchy(&resolved_path) {
                             Ok(ids) => {
@@ -942,7 +857,9 @@ impl<'a, 'b> TabViewer for EditorTabViewer<'a, 'b> {
                             self.editor.vfs.project_root(),
                             &path,
                         ) else {
-                            log::error!("Refusing to attach an unsafe or stale project script path");
+                            log::error!(
+                                "Refusing to attach an unsafe or stale project script path"
+                            );
                             return;
                         };
                         if let Some(sel) = self.editor.selected_node {
@@ -1061,7 +978,6 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
             ui.checkbox(&mut self.editor.show_grid, "Grid");
             ui.checkbox(&mut self.editor.show_trajectory, "Trajectory");
             ui.checkbox(&mut self.editor.show_lights, "Lights");
-            ui.checkbox(&mut self.editor.show_kinesis_debug, "Kinesis");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("FPS: {:.0}", self.engine.fps));
             });
@@ -1081,7 +997,9 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
             Color32::WHITE,
         );
 
-        self.editor.camera.handle_input(ui, &response, self.engine.dt);
+        self.editor
+            .camera
+            .handle_input(ui, &response, self.engine.dt);
 
         // Gizmo interaction on selected node
         let aspect = rect.width().max(1.0) / rect.height().max(1.0);
@@ -1092,24 +1010,25 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
         if let Some(sel_id) = self.editor.selected_node {
             if let Some(node) = self.engine.scene.nodes.get(sel_id) {
                 let tf = node.transform;
-                let gizmo_tf = transform_gizmo_egui::math::Transform::from_scale_rotation_translation(
-                    transform_gizmo_egui::math::DVec3::new(
-                        tf.scale.x as f64,
-                        tf.scale.y as f64,
-                        tf.scale.z as f64,
-                    ),
-                    transform_gizmo_egui::math::DQuat::from_xyzw(
-                        tf.rotation.x as f64,
-                        tf.rotation.y as f64,
-                        tf.rotation.z as f64,
-                        tf.rotation.w as f64,
-                    ),
-                    transform_gizmo_egui::math::DVec3::new(
-                        tf.translation.x as f64,
-                        tf.translation.y as f64,
-                        tf.translation.z as f64,
-                    ),
-                );
+                let gizmo_tf =
+                    transform_gizmo_egui::math::Transform::from_scale_rotation_translation(
+                        transform_gizmo_egui::math::DVec3::new(
+                            tf.scale.x as f64,
+                            tf.scale.y as f64,
+                            tf.scale.z as f64,
+                        ),
+                        transform_gizmo_egui::math::DQuat::from_xyzw(
+                            tf.rotation.x as f64,
+                            tf.rotation.y as f64,
+                            tf.rotation.z as f64,
+                            tf.rotation.w as f64,
+                        ),
+                        transform_gizmo_egui::math::DVec3::new(
+                            tf.translation.x as f64,
+                            tf.translation.y as f64,
+                            tf.translation.z as f64,
+                        ),
+                    );
 
                 self.editor.gizmo.update_config(GizmoConfig {
                     view_matrix: view.as_dmat4().transpose().to_cols_array_2d().into(),
@@ -1250,7 +1169,7 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                         if id == self.engine.scene.root || !node.enabled {
                             continue;
                         }
-                        if node.mesh_renderer.is_none() && node.light.is_none() && node.ragdoll.is_none() {
+                        if node.mesh_renderer.is_none() && node.light.is_none() {
                             continue;
                         }
                         let world_pos = self
@@ -1258,7 +1177,8 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                             .scene
                             .world_matrix(id)
                             .transform_point3(Vec3::ZERO);
-                        let clip = vp * fengine_math::Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+                        let clip = vp
+                            * fengine_math::Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
                         if clip.w > 0.001 {
                             let ndc_x = clip.x / clip.w;
                             let ndc_y = clip.y / clip.w;
@@ -1279,22 +1199,7 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
         if !gizmo_used && (lmb_clicked || rmb_clicked) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let (ray_o, ray_d) = self.editor.camera.screen_to_ray(pos, rect);
-                if self.editor.play_state == PlayState::Playing && lmb_clicked {
-                    if let Some((hit_node, hit_bone, hit_pt, _toi)) =
-                        self.engine.scene.raycast_ragdoll_bone(ray_o, ray_d)
-                    {
-                        let imp = ray_d.normalize_or_zero() * 55.0;
-                        self.engine
-                            .scene
-                            .hit_ragdoll_bone(Some(hit_node), hit_bone, imp, Some(hit_pt));
-                        log::info!("[Kinesis] Shot bone {}", hit_bone.name());
-                        self.editor.selected_nodes = vec![hit_node];
-                        self.editor.selected_node = Some(hit_node);
-                    } else if let Some((hit_id, _dist)) = self.engine.scene.raycast_nodes(ray_o, ray_d) {
-                        self.editor.selected_nodes = vec![hit_id];
-                        self.editor.selected_node = Some(hit_id);
-                    }
-                } else if let Some((hit_id, _dist)) = self.engine.scene.raycast_nodes(ray_o, ray_d) {
+                if let Some((hit_id, _dist)) = self.engine.scene.raycast_nodes(ray_o, ray_d) {
                     if lmb_clicked && ui.input(|i| i.modifiers.shift) {
                         if !self.editor.selected_nodes.contains(&hit_id) {
                             self.editor.selected_nodes.push(hit_id);
@@ -1347,8 +1252,7 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                                         clone.transform.translation += Vec3::new(0.8, 0.0, 0.8);
                                         clone.children.clear();
                                         clone.rigid_body = None;
-                                        let parent =
-                                            clone.parent.unwrap_or(self.engine.scene.root);
+                                        let parent = clone.parent.unwrap_or(self.engine.scene.root);
                                         self.editor.commands.push_and_execute(
                                             EditorCommand::CreateNode {
                                                 created: None,
@@ -1362,7 +1266,9 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                                     close_menu = true;
                                 }
                                 if ui
-                                    .button(RichText::new("🗑 Delete (Del)").color(Color32::LIGHT_RED))
+                                    .button(
+                                        RichText::new("🗑 Delete (Del)").color(Color32::LIGHT_RED),
+                                    )
                                     .clicked()
                                 {
                                     let to_delete: Vec<NodeId> =
@@ -1484,8 +1390,8 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                 continue;
             }
             if let Some(light) = &node.light {
-                let is_sel =
-                    self.editor.selected_node == Some(id) || self.editor.selected_nodes.contains(&id);
+                let is_sel = self.editor.selected_node == Some(id)
+                    || self.editor.selected_nodes.contains(&id);
                 let gizmo_col = if is_sel {
                     [1.0, 0.85, 0.2, 1.0]
                 } else {
@@ -1585,14 +1491,11 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                 }
             }
             if let Some(mr) = &node.mesh_renderer {
-                let mesh_key = self
-                    .editor
-                    .mesh_cache
-                    .key_for(
-                        &mr.mesh,
-                        self.editor.vfs.project_root(),
-                        &self.editor.trusted_external_models,
-                    );
+                let mesh_key = self.editor.mesh_cache.key_for(
+                    &mr.mesh,
+                    self.editor.vfs.project_root(),
+                    &self.editor.trusted_external_models,
+                );
                 let (bmin, bmax) = self
                     .editor
                     .mesh_cache
@@ -1615,70 +1518,29 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
             }
         }
 
-        // Render all 16 anatomical limbs of active Kinesis ragdolls
-        let mut kinesis_gizmos: Vec<DebugLineList> = Vec::new();
-        for (&node_id, ch) in &self.engine.scene.ragdolls {
-            let is_sel = self.editor.selected_node == Some(node_id)
-                || self.editor.selected_nodes.contains(&node_id);
-            for bt in ch.rig.bone_transforms(&self.engine.scene.rigid_body_set) {
-                let bone_mat = fengine_math::Mat4::from_scale_rotation_translation(
-                    bt.half_extents * 2.0,
-                    bt.rotation,
-                    bt.position,
-                );
-                items.push(SceneDrawItem {
-                    mesh_key: 1,
-                    model: bone_mat.to_cols_array_2d(),
-                    base_color: bt.color,
-                    metallic: 0.08,
-                    roughness: 0.65,
-                    selected: is_sel,
-                    bounds_min: [-0.5; 3],
-                    bounds_max: [0.5; 3],
-                });
-            }
+        let mut debug_lines = light_gizmos;
 
-            if self.editor.show_kinesis_debug {
-                let d = &ch.debug;
-                let r = 0.09f32;
-                let cross = |p: Vec3| -> Vec<([f32; 3], [f32; 3])> {
-                    vec![
-                        ([p.x - r, p.y, p.z], [p.x + r, p.y, p.z]),
-                        ([p.x, p.y - r, p.z], [p.x, p.y + r, p.z]),
-                        ([p.x, p.y, p.z - r], [p.x, p.y, p.z + r]),
-                    ]
-                };
-                // Yellow COM cross
-                kinesis_gizmos.push(DebugLineList {
-                    segments: cross(d.com),
-                    color: [1.0, 0.92, 0.2, 1.0],
-                });
-                // Magenta Capture Point & Support Center line
-                let mut cp_segs = cross(d.capture_point);
-                cp_segs.push((d.support_center.to_array(), d.capture_point.to_array()));
-                kinesis_gizmos.push(DebugLineList {
-                    segments: cp_segs,
-                    color: [0.95, 0.25, 0.90, 1.0],
-                });
-                if let Some(impact) = d.predicted_impact {
-                    kinesis_gizmos.push(DebugLineList {
-                        segments: cross(impact),
-                        color: [1.0, 0.45, 0.15, 1.0],
-                    });
-                }
-                for gt in d.grab_targets.into_iter().flatten() {
-                    let mut segs = cross(gt);
-                    segs.push((d.com.to_array(), gt.to_array()));
-                    kinesis_gizmos.push(DebugLineList {
-                        segments: segs,
-                        color: [0.15, 0.95, 0.95, 1.0],
-                    });
-                }
+        // Draw loaded ozz skeletons as parent-child lines. This gives the
+        // editor an immediate way to inspect imported joint hierarchies while
+        // the current forward renderer still uses its existing static mesh
+        // path.
+        for &node_id in self.engine.scene.animation_runtimes.keys() {
+            let segments = self.engine.scene.skeleton_debug_lines(node_id);
+            if segments.is_empty() {
+                continue;
             }
+            let selected = self.editor.selected_node == Some(node_id)
+                || self.editor.selected_nodes.contains(&node_id);
+            debug_lines.push(DebugLineList {
+                segments,
+                color: if selected {
+                    [1.0, 0.75, 0.15, 1.0]
+                } else {
+                    [0.2, 0.85, 1.0, 1.0]
+                },
+            });
         }
 
-        let mut debug_lines = light_gizmos;
-        debug_lines.extend(kinesis_gizmos);
         if self.editor.show_trajectory {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1803,13 +1665,18 @@ impl GameCallbacks for FEngineEditor {
                 self.asset_browser.needs_refresh = true;
                 for path in changed {
                     if path.extension().and_then(|e| e.to_str()) == Some("luau") {
-                        if let Ok((safe_path, source)) = path_safety::read_project_regular_file(
-                            &self.watcher_root,
-                            &path,
-                        ) {
+                        if let Ok((safe_path, source)) =
+                            path_safety::read_project_regular_file(&self.watcher_root, &path)
+                        {
                             log::info!("Hot-reloading Luau script: {}", safe_path.display());
-                            if let Err(error) = engine.script.load_source(&source, safe_path.to_string_lossy().as_ref()) {
-                                log::error!("Hot-reload failed for {}: {error}", safe_path.display());
+                            if let Err(error) = engine
+                                .script
+                                .load_source(&source, safe_path.to_string_lossy().as_ref())
+                            {
+                                log::error!(
+                                    "Hot-reload failed for {}: {error}",
+                                    safe_path.display()
+                                );
                             }
                         } else {
                             log::warn!(
@@ -1904,13 +1771,18 @@ impl GameCallbacks for FEngineEditor {
                                         log::error!("Failed to save project manifest: {error}");
                                     }
                                 }
-                                Err(error) => log::error!("Failed to serialize project manifest: {error}"),
+                                Err(error) => {
+                                    log::error!("Failed to serialize project manifest: {error}")
+                                }
                             }
                             self.save_scene(engine.scene, false);
                             ui.close();
                         }
                     }
-                    if ui.button("🚀 Export Game (Win / Android / iOS)...").clicked() {
+                    if ui
+                        .button("🚀 Export Game (Win / Android / iOS)...")
+                        .clicked()
+                    {
                         self.export_dialog.open = true;
                         ui.close();
                     }
@@ -1929,10 +1801,9 @@ impl GameCallbacks for FEngineEditor {
                             dlg = dlg.set_directory(proj.root_dir.join("scenes"));
                         }
                         if let Some(p) = dlg.pick_file() {
-                            if let Some(safe_path) = path_safety::safe_project_abs_path(
-                                self.vfs.project_root(),
-                                &p,
-                            ) {
+                            if let Some(safe_path) =
+                                path_safety::safe_project_abs_path(self.vfs.project_root(), &p)
+                            {
                                 self.open_scene(safe_path, engine.scene);
                             } else {
                                 log::error!("Refusing to open a scene outside the active project");
@@ -2029,28 +1900,6 @@ impl GameCallbacks for FEngineEditor {
                         );
                         ui.close();
                     }
-                    if ui.button("Kinesis Character").clicked() {
-                        let mut t = Node::empty("KinesisActor", Some(parent));
-                        t.transform.translation = Vec3::new(0.0, 0.02, 0.0);
-                        t.ragdoll = Some(RagdollComponent::default());
-                        self.commands.push_and_execute(
-                            EditorCommand::CreateNode {
-                                created: None,
-                                parent,
-                                template: t,
-                            },
-                            engine.scene,
-                            &mut self.selected_node,
-                        );
-                        ui.close();
-                    }
-                    if ui.button("Kinesis Test Arena").clicked() {
-                        *engine.scene = SceneWorld::new();
-                        Self::setup_kinesis_arena(engine.scene, &mut self.selected_node);
-                        self.current_scene_path = None;
-                        self.commands.clear();
-                        ui.close();
-                    }
                     ui.separator();
                     if ui.button("Import glTF / GLB...").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
@@ -2062,19 +1911,26 @@ impl GameCallbacks for FEngineEditor {
                                 self.vfs.project_root(),
                             ) {
                                 Ok(()) => {
-                                    match gltf_safety::resolve_editor_model_path(&p, self.vfs.project_root()) {
+                                    match gltf_safety::resolve_editor_model_path(
+                                        &p,
+                                        self.vfs.project_root(),
+                                    ) {
                                         Ok(resolved_path) => {
                                             if !resolved_path.starts_with(self.vfs.project_root()) {
-                                                self.trusted_external_models.insert(resolved_path.clone());
+                                                self.trusted_external_models
+                                                    .insert(resolved_path.clone());
                                             }
-                                            match engine.scene.import_gltf_hierarchy(&resolved_path) {
-                                            Ok(ids) => {
-                                                log::info!("Imported {} glTF nodes", ids.len());
-                                                if let Some(&first) = ids.first() {
-                                                    self.selected_node = Some(first);
+                                            match engine.scene.import_gltf_hierarchy(&resolved_path)
+                                            {
+                                                Ok(ids) => {
+                                                    log::info!("Imported {} glTF nodes", ids.len());
+                                                    if let Some(&first) = ids.first() {
+                                                        self.selected_node = Some(first);
+                                                    }
                                                 }
-                                            }
-                                            Err(err) => log::error!("Import glTF failed: {err}"),
+                                                Err(err) => {
+                                                    log::error!("Import glTF failed: {err}")
+                                                }
                                             }
                                         }
                                         Err(error) => log::error!("glTF import rejected: {error}"),
