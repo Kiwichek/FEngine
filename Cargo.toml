@@ -21,7 +21,7 @@ members = [
 version = "0.1.0-alpha.2"
 edition = "2021"
 authors = ["FEngine Team"]
-license = "LicenseRef-FEngine-Proprietary"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 # Windowing & handles
