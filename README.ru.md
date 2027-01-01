@@ -24,12 +24,16 @@ headless-векторизованные среды, работающие на в
 - [Крейты — архитектура вкратце](#крейты--архитектура-вкратце)
 - [Ядро симуляции: `fengine-sim`](#ядро-симуляции-fengine-sim)
 - [Сенсоры и наблюдения](#сенсоры-и-наблюдения)
+- [Робототехнические сенсоры и sim-to-real](#робототехнические-сенсоры-и-sim-to-real)
+- [Минимальный импортёр URDF](#минимальный-импортёр-urdf)
 - [Эпизоды обучения с подкреплением на Luau](#эпизоды-обучения-с-подкреплением-на-luau)
 - [Векторизованные среды Python: `fengine-py`](#векторизованные-среды-python-fengine-py)
+- [Экосистема ML / RL и воспроизводимость](#экосистема-ml--rl-и-воспроизводимость)
 - [Headless-раннер: `fengine-headless`](#headless-раннер-fengine-headless)
 - [Скриптинг (Luau)](#скриптинг-luau)
 - [Рендеринг: `fengine-rhi` (Vulkan / Metal)](#рендеринг-fengine-rhi-vulkan--metal)
 - [Физика (Rapier3D)](#физика-rapier3d)
+- [Сочленения, силы и детектирование контактов](#сочленения-силы-и-детектирование-контактов)
 - [Анимации (ozz) и морф-таргеты](#анимации-ozz-и-морф-таргеты)
 - [Редактор](#редактор)
 - [Плеер и экспорт](#плеер-и-экспорт)
@@ -121,7 +125,7 @@ obs, rewards, dones = env.step(actions)            # actions: float32 (64, actio
 | `fengine-math` | ядро | Реэкспорт `glam`, `Transform` (перенос/поворот/масштаб), помощники для углов Эйлера, serde. |
 | `fengine-vfs` | ядро | Виртуальная ФС (`vfs`), манифест проекта `.fproj` (`FEngineProject`), классификация ассетов, `HotReloadWatcher` (notify), чтение через mmap. |
 | `fengine-script` | ядро | Luau на `mlua` (`luau` + `serde` + `send`), `ScriptEngine`, песочница и лимиты, API `engine.*`, очередь команд сцены. |
-| `fengine-scene` | ядро | `SceneWorld` (граф узлов на slotmap), компоненты (mesh, light, physics, sensors, skeleton), загрузка/сохранение `.fscene.json`, импорт glTF, генерация мешей, ozz-плеер, бейкер glTF→ozz, сборка палитры скиннинга. |
+| `fengine-scene` | ядро | `SceneWorld` (граф узлов на slotmap), компоненты (mesh, light, physics, joints, sensors, skeleton), загрузка/сохранение `.fscene.json`, импорт glTF, минимальный импортёр URDF, генерация мешей, ozz-плеер, бейкер glTF→ozz, сборка палитры скиннинга. |
 | `fengine-sim` | **ядро симуляции** | Headless `World` + `Scenario`: скрипты → анимации → физика → синхронизация трансформов. Ни окна, ни GPU, ни аудио. |
 | `fengine-rhi` | рендер | Интерфейс GPU: Vulkan (`ash` + `ash-window`) на Windows/Android/Linux, Metal (`objc2-metal`) на macOS/iOS, трансляция WGSL→SPIR-V/MSL через `naga`, scene pass (PBR-подобное освещение, скиннинг, морф-таргеты), проход egui. |
 | `fengine-ui` | рендер | `UiSystem` поверх `egui::Context` + `egui-winit`: отдаёт тесселированные примитивы и дельты текстур в RHI. |
@@ -171,6 +175,10 @@ world.advance(1.0, FIXED_DT);      // 60 фиксированных шагов
   сэмплирование анимаций → шаг физики Rapier3D → синхронизацию трансформов. `dt`
   должен быть конечным и `> 0`, иначе шаг отклоняется (`StepReport::rejected`).
 - `World::advance(seconds, dt)` повторяет фиксированные шаги и возвращает их число.
+- `World::step_n(dt, steps)` — action repeat / frame skip: делает `steps` шагов,
+  останавливается при отклонённом шаге и возвращает последний `StepReport`.
+- `World::seed()` / `World::set_seed(seed)` хранят seed мира, который Python-мост
+  использует для воспроизводимого сидирования сред.
 - `World` выставляет `scene`, `script`, `physics_paused` и `scripts_paused` — то же
   состояние, которым управляют редактор и плеер через `EngineContext`.
 - `World::tick()` / `World::elapsed()` сбрасываются при `reset_episode()`.
@@ -212,6 +220,56 @@ let all: Vec<f32> = world.observe_all();       // все включённые у
 параметры вне диапазонов, а `SceneWorld::raycast_sensor` возвращает
 `Vec<RaycastSensorRay>` (начало, направление, дистанция, попадание) для визуализации.
 
+## Робототехнические сенсоры и sim-to-real
+
+`fengine-scene` также содержит headless-сенсоры для робототехники (компоненты
+сериализуются в JSON сцены и читаются через `fengine-sim`):
+
+- **`Lidar3dComponent`** — вращающийся 3D-лидар в виде сетки лучей Rapier3D
+  (`horizontal_rays`, `vertical_rings`, `horizontal_fov_degrees`,
+  `vertical_fov_degrees`, `max_distance`, `origin_offset`).
+  `world.lidar_3d_distances(node)` возвращает дистанции в порядке «кольцо за кольцом»
+  (`max_distance` при промахе); `validate_lidar_3d` проверяет лимиты (не более
+  1 048 576 лучей, 4 096 горизонтальных лучей, 512 колец).
+- **`DepthCameraComponent`** — headless-камера глубины / сегментации (`width`,
+  `height`, `fov_degrees`, `max_distance`, `origin_offset`; по умолчанию 64×48, 90°).
+  `world.depth_camera(node)` возвращает построчный `Vec<f32>` глубин, а
+  `world.segmentation_camera(node)` — построчный `Vec<u32>` идентификаторов (`0` при
+  промахе, индекс узла + 1 при попадании). `validate_depth_camera` ограничивает
+  размеры значением 1024.
+- **`ImuComponent` / `ImuReading`** — акселерометр и гироскоп в локальной системе узла
+  (`include_gravity`, по умолчанию `true`); `world.imu_reading(node) ->
+  Option<ImuReading>` с полями `accel: Vec3` и `gyro: Vec3`.
+- **`joint_state(node)`** — `(position_or_angle, velocity)` для узла с revolute- или
+  prismatic-сочленением (`None` в остальных случаях).
+- **`SensorNoiseConfig` / `SensorNoiseModel`** — детерминированная sim-to-real
+  порча сенсоров: `gaussian_std`, `bias_drift_rate`, `dropout_prob`, `latency_steps`.
+  `SensorNoiseModel::new(config, seed).apply(&raw, dt)` добавляет гауссов шум,
+  случайное блуждание смещения (bias drift), dropout (обнуление отсчёта) и кольцевой
+  буфер задержки (нули, пока не прошло `latency_steps` шагов). Используется SplitMix64
+  + Box–Muller, поэтому результат воспроизводим для заданного seed.
+
+## Минимальный импортёр URDF
+
+`fengine_scene::load_urdf_str(xml) -> Result<SceneWorld, SceneError>`
+(`crates/fengine-scene/src/urdf.rs`) превращает минимальный URDF-документ в готовый к
+физике `SceneWorld`:
+
+- `<link>` становится узлом с кубическим мешем и физическим телом: корневые ссылки —
+  `Static`, дочерние — `Dynamic`. Формы столкновения `<box size>`, `<sphere radius>`
+  и `<cylinder radius/length>` сводятся к half-extents коллайдера (по умолчанию
+  `0.05`, если известной формы столкновения нет).
+- `<joint>` поддерживает `fixed`, `revolute` / `continuous` и `prismatic` с
+  `<axis xyz>`, `<origin xyz/rpy>` и лимитами `lower` / `upper` (`Spherical` есть в
+  `JointKind`, но из URDF не парсится).
+- Позы ссылок вычисляются по кинематическому дереву; `SceneError::Urdf`
+  возвращается при отсутствии `<robot>`, пустом списке ссылок, дубликатах ссылок,
+  ссылках на неизвестные ссылки, соединении ссылки с самой собой, нулевой оси,
+  перевёрнутых лимитах, неподдерживаемом типе сочленения или разорванном / циклическом
+  графе сочленений.
+- Возвращённый мир вызывает `rebuild_physics()`, поэтому сочленения сразу становятся
+  живыми impulse-сочленениями Rapier3D.
+
 ## Эпизоды обучения с подкреплением на Luau
 
 Luau-скрипты управляют циклом обучения через привычные RL-понятия:
@@ -224,6 +282,10 @@ Luau-скрипты управляют циклом обучения через 
 | `finish_episode(done)` | Помечает эпизод завершённым (`done` по умолчанию `true`; также `engine.finish_episode`). |
 | `engine.set_translation(name, x, y, z)` | Телепортирует первый узел с этим именем (вместе с твёрдым телом; скорости динамического тела обнуляются). |
 | `engine.set_velocity(name, vx, vy, vz)` | Задаёт линейную скорость динамического твёрдого тела (газ / руление). |
+| `engine.apply_force(name, fx, fy, fz)` | Прикладывает постоянную силу к динамическому телу (сбрасывается после шага физики). |
+| `engine.apply_torque(name, tx, ty, tz)` | Прикладывает постоянный момент к динамическому телу. |
+| `engine.apply_impulse(name, ix, iy, iz)` | Прикладывает мгновенный импульс к динамическому телу. |
+| `engine.set_joint_motor(name, target_pos, target_vel, stiffness, damping, max_force)` | Обновляет PD-мотор сочленения на узле (`stiffness`, `damping`, `max_force` должны быть неотрицательными). |
 | `engine.log(message)` | Пишет в буфер лога скрипта (ограниченный, строка обрезается). |
 | `engine.version` | Строка версии движка. |
 
@@ -287,22 +349,36 @@ pip install --force-reinstall dist\fengine-*.whl
 import fengine
 import numpy as np
 
-env = fengine.VecEnv("examples/rl-project/project.fproj", num_envs=64)
+env = fengine.VecEnv("examples/rl-project/project.fproj", num_envs=64,
+                     frame_skip=1, max_episode_steps=None, seed=None)
 obs = env.reset()                              # float32 (num_envs, obs_dim)
 obs, rewards, dones = env.step(actions)        # actions: float32 (num_envs, action_dim)
+obs, rewards, terminated, truncated = env.step_gym(actions)  # в стиле Gymnasium
 ```
 
 - Манифест `.fproj` читается один раз; его сцена и входной скрипт валидируются и
   превращаются в `Scenario`, после чего создаются `num_envs` независимых миров.
-- `step(actions)` освобождает GIL и шагает пул параллельно через rayon. Каждая строка
-  уходит в Luau `apply_action(actions)`; `rewards` — награда, собранная за этот шаг
-  (дельта `add_reward`); `dones` — результат `finish_episode(...)`. Завершённые миры
+- Конструктор: `VecEnv(project_path, num_envs=1, dt=1/60, frame_skip=1,
+  max_episode_steps=None, seed=None)`. `frame_skip` — сколько фиксированных шагов `dt`
+  выполняет каждый `step()`; `max_episode_steps` обрезает эпизоды; `seed` задаёт
+  сид среды `i` как `seed.wrapping_add(i)`.
+- `reset(seed=None)` возвращает float32-наблюдения `(num_envs, obs_dim)` и при
+  переданном `seed` заново сидирует каждую среду.
+- `step(actions, frame_skip=None)` освобождает GIL и шагает пул параллельно через
+  rayon. Каждая строка уходит в Luau `apply_action(actions)`, затем мир делается
+  `frame_skip` шагов через `World::step_n`. `rewards` — награда, собранная за этот
+  шаг (дельта `add_reward`); `dones = terminated | truncated`. Завершённые миры
   сбрасываются автоматически (`reset_episode()` → `on_reset()`); возвращённое
   наблюдение — первое наблюдение нового эпизода.
+- `step_gym(actions, frame_skip=None)` возвращает Gymnasium-кортеж
+  `(obs, rewards, terminated, truncated)`.
 - Результаты возвращаются как numpy-массивы (`float32` / `bool`); буфер наблюдений
   только решейпится, без повторного копирования.
 - Также доступны: `env.reset()`, `env.observe()`, `env.num_envs`, `env.obs_dim`,
-  `env.action_dim`, `env.dt`.
+  `env.action_dim`, `env.dt`, `env.frame_skip`, `env.max_episode_steps`.
+- Прямые методы управления обходят Luau и работают синхронно с одной средой
+  (`env_idx`), возвращая `bool` (см. [Экосистема ML / RL и
+  воспроизводимость](#экосистема-ml--rl-и-воспроизводимость)).
 - Если сцена даёт 0 наблюдений, поднимается `ValueError` — добавьте
   `RaycastSensorComponent` и/или `StateExtractorComponent` на наблюдаемые узлы.
 - Демо: `examples/rl-project` (машинка + препятствие + лидар/state extractor + RL-скрипт)
@@ -310,6 +386,26 @@ obs, rewards, dones = env.step(actions)        # actions: float32 (num_envs, act
 - Требования к сборке: Python 3.9+ с заголовками разработки, тулчейн Rust, `maturin`
   (`pip install maturin`). Дополнительные крейты (pyo3, numpy, rayon и их зависимости)
   вендорены в `libs/`, как и весь остальной воркспейс.
+
+## Экосистема ML / RL и воспроизводимость
+
+- **`fengine-sim::World`:** `seed()` / `set_seed(seed)`, `step_n(dt, steps)` (action
+  repeat), `set_node_physics_params_by_name(name, friction, restitution)`,
+  `apply_force_by_name`, `apply_torque_by_name`, `apply_impulse_by_name`,
+  `set_joint_motor_by_name`, а также чтение сенсоров (`observe`, `lidar_3d_distances`,
+  `depth_camera`, `segmentation_camera`, `imu_reading`, `joint_state`, `contacts`,
+  `is_in_contact`).
+- **Python `VecEnv`:** аргументы конструктора `frame_skip`, `max_episode_steps`, `seed`;
+  сидирование при сбросе через `reset(seed=...)`; переопределение на вызов через
+  `step(actions, frame_skip=...)`; Gymnasium-стиль `step_gym(...)`.
+- **Прямое управление из Python (в обход Luau)** по одной среде через `env_idx`:
+  `set_node_translation(env_idx, name, x, y, z)`,
+  `set_node_velocity(env_idx, name, vx, vy, vz)`,
+  `apply_force(env_idx, name, fx, fy, fz)`,
+  `apply_impulse(env_idx, name, ix, iy, iz)`,
+  `set_node_physics_params(env_idx, name, friction=None, restitution=None)`.
+  Все возвращают `bool` — найден ли узел/тело и валидны ли значения; недопустимый
+  `env_idx` поднимает `ValueError`.
 
 ## Headless-раннер: `fengine-headless`
 
@@ -343,7 +439,10 @@ OPTIONS:
 - Хуки жизненного цикла: `on_init()`, `on_update(dt)`, а также RL-хуки `on_reset()` и
   `apply_action(actions)`.
 - API движка: `engine.log`, `engine.version`, `engine.add_reward`,
-  `engine.finish_episode`, `engine.set_translation`, `engine.set_velocity`.
+  `engine.finish_episode`, `engine.set_translation`, `engine.set_velocity`,
+  `engine.apply_force`, `engine.apply_torque`, `engine.apply_impulse`,
+  `engine.set_joint_motor`. Все векторные и моторные аргументы проверяются по
+  диапазонам, некорректные вызовы молча игнорируются.
 - Мутация сцены отложенная: скрипт складывает `ScriptCommand`, которые симуляция
   применяет одним батчем (никакой реентерабельности в `SceneWorld` из Lua).
 - Файлы скриптов — `*.luau` (`.lua` тоже принимается браузером ассетов).
@@ -386,6 +485,36 @@ OPTIONS:
   headless-прогоны остаются пригодными к работе и без `--release`.
 - Физика отделена от скриптов флагами `physics_paused` / `scripts_paused`; анимации
   продолжают идти, даже когда физика или скрипты на паузе.
+
+## Сочленения, силы и детектирование контактов
+
+- **`JointComponent`** находится на дочернем узле и связывает его с `parent`: `kind`
+  (`JointKind::Revolute { axis }`, `Prismatic { axis }`, `Spherical`, `Fixed`),
+  `local_anchor_parent`, `local_anchor_child`, опциональные `limits: Option<[f32; 2]>`
+  и `motor: Option<JointMotor>`. `validate_joint` ограничивает якоря (±1e6), цели
+  (±1e4) и коэффициенты (`0..=1e6`).
+- **`JointMotor`** — параметры PD-мотора: `target_pos`, `target_vel`, `stiffness`,
+  `damping`, `max_force` (силовая модель мотора).
+- **Интеграция с Rapier3D:** `SceneWorld::rebuild_physics` создаёт по одному
+  generic-сочленению Rapier на каждый `JointComponent` в
+  `SceneWorld::impulse_joint_set` (`rapier3d::prelude::ImpulseJointSet`) и сохраняет
+  хэндл на узле. Набор сочленений шагает и синхронизируется с телами на каждом шаге
+  физики.
+- `set_joint_motor_by_name(name, target_pos, target_vel, stiffness, damping, max_force)`
+  обновляет живой мотор сочленения (revolute → `AngX`, prismatic → `LinX`) и компонент;
+  возвращает `false` для fixed-сочленений, отсутствующих узлов и невалидных значений.
+- **Силы, моменты и импульсы:** `SceneWorld::{apply_node_force_by_name,
+  apply_node_torque_by_name, apply_node_impulse_by_name}` (постоянные сила/момент и
+  мгновенный импульс, прикладываются к центру масс) и обёртки
+  `World::{apply_force_by_name, apply_torque_by_name, apply_impulse_by_name}`. Это
+  Rust-эквиваленты `engine.apply_force` / `engine.apply_torque` /
+  `engine.apply_impulse` и `engine.set_joint_motor`.
+- **Детектирование контактов:** `ContactInfo { other: Option<NodeId>, normal: Vec3,
+  total_impulse: f32 }`; `contacts(node_id)` возвращает активные контакты твёрдого
+  тела узла, а `is_in_contact(node_id)` — удобный булев признак. Оба метода есть у
+  `SceneWorld` и `World`.
+- `set_node_physics_params_by_name(name, friction, restitution)` обновляет и коллайдер,
+  и `PhysicsComponent` (значения `0..=1`); доступен у `SceneWorld` и `World`.
 
 ## Анимации (ozz) и морф-таргеты
 

@@ -3,6 +3,7 @@ pub mod morph;
 pub mod ozz_bake;
 pub mod sensors;
 pub mod skeleton;
+pub mod urdf;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -15,9 +16,12 @@ use slotmap::{new_key_type, SlotMap};
 use thiserror::Error;
 
 pub use sensors::{
-    validate_raycast_sensor, RaycastSensorComponent, RaycastSensorRay, StateExtractorComponent,
+    validate_depth_camera, validate_lidar_3d, validate_raycast_sensor, ContactInfo,
+    DepthCameraComponent, ImuComponent, ImuReading, Lidar3dComponent, RaycastSensorComponent,
+    RaycastSensorRay, SensorNoiseConfig, SensorNoiseModel, StateExtractorComponent,
 };
 pub use skeleton::{OzzAnimationPlayer, OzzJoint, SkeletonComponent};
+pub use urdf::load_urdf_str;
 
 new_key_type! {
     pub struct NodeId;
@@ -35,6 +39,8 @@ pub enum SceneError {
     Io(#[from] std::io::Error),
     #[error("failed to load ozz animation resource {0}: {1}")]
     OzzLoad(String, String),
+    #[error("invalid URDF: {0}")]
+    Urdf(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -129,6 +135,84 @@ pub struct ScriptComponent {
     pub path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum JointKind {
+    Revolute { axis: Vec3 },
+    Prismatic { axis: Vec3 },
+    Spherical,
+    Fixed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JointMotor {
+    pub target_pos: f32,
+    pub target_vel: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub max_force: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JointComponent {
+    pub parent: NodeId,
+    pub kind: JointKind,
+    pub local_anchor_parent: Vec3,
+    pub local_anchor_child: Vec3,
+    pub limits: Option<[f32; 2]>,
+    #[serde(default)]
+    pub motor: Option<JointMotor>,
+}
+
+const MAX_JOINT_TARGET: f32 = 1.0e4;
+const MAX_MOTOR_GAIN: f32 = 1.0e6;
+
+pub fn validate_joint(joint: &JointComponent) -> Result<(), String> {
+    if !joint.local_anchor_parent.is_finite()
+        || joint.local_anchor_parent.abs().max_element() > 1.0e6
+        || !joint.local_anchor_child.is_finite()
+        || joint.local_anchor_child.abs().max_element() > 1.0e6
+    {
+        return Err("joint anchors must be finite and within ±1e6".into());
+    }
+    match &joint.kind {
+        JointKind::Revolute { axis } | JointKind::Prismatic { axis } => {
+            if !axis.is_finite()
+                || axis.abs().max_element() > 1.0e6
+                || axis.length_squared() < 1e-8
+            {
+                return Err("joint axis must be finite and non-zero".into());
+            }
+        }
+        JointKind::Spherical | JointKind::Fixed => {}
+    }
+    if let Some([min, max]) = joint.limits {
+        if !min.is_finite()
+            || !max.is_finite()
+            || min > max
+            || min.abs() > MAX_JOINT_TARGET
+            || max.abs() > MAX_JOINT_TARGET
+        {
+            return Err("joint limits must be finite, ordered and within ±1e4".into());
+        }
+    }
+    if let Some(motor) = &joint.motor {
+        if !motor.target_pos.is_finite()
+            || motor.target_pos.abs() > MAX_JOINT_TARGET
+            || !motor.target_vel.is_finite()
+            || motor.target_vel.abs() > MAX_JOINT_TARGET
+            || !motor.stiffness.is_finite()
+            || !(0.0..=MAX_MOTOR_GAIN).contains(&motor.stiffness)
+            || !motor.damping.is_finite()
+            || !(0.0..=MAX_MOTOR_GAIN).contains(&motor.damping)
+            || !motor.max_force.is_finite()
+            || !(0.0..=MAX_MOTOR_GAIN).contains(&motor.max_force)
+        {
+            return Err("joint motor parameters are invalid or out of bounds".into());
+        }
+    }
+    Ok(())
+}
+
 /// A single node in the scene hierarchy (Godot/Unity style).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
@@ -149,8 +233,21 @@ pub struct Node {
     /// AI sensor: selects state values packed into the observation vector.
     #[serde(default)]
     pub state_extractor: Option<StateExtractorComponent>,
+    /// Robotics sensor: 3D lidar ray grid.
+    #[serde(default)]
+    pub lidar_3d: Option<Lidar3dComponent>,
+    /// Robotics sensor: headless depth/segmentation camera.
+    #[serde(default)]
+    pub depth_camera: Option<DepthCameraComponent>,
+    /// Robotics sensor: inertial measurement unit.
+    #[serde(default)]
+    pub imu: Option<ImuComponent>,
+    #[serde(default)]
+    pub joint: Option<JointComponent>,
     #[serde(skip)]
     pub rigid_body: Option<RigidBodyHandle>,
+    #[serde(skip)]
+    pub joint_handle: Option<ImpulseJointHandle>,
 }
 
 impl Node {
@@ -168,7 +265,12 @@ impl Node {
             skeleton: None,
             raycast_sensor: None,
             state_extractor: None,
+            lidar_3d: None,
+            depth_camera: None,
+            imu: None,
+            joint: None,
             rigid_body: None,
+            joint_handle: None,
         }
     }
 }
@@ -411,6 +513,9 @@ impl SceneWorld {
         self.multibody_joint_set = MultibodyJointSet::new();
         self.ccd_solver = CCDSolver::new();
         self.query_pipeline = QueryPipeline::new();
+        for (_, node) in self.nodes.iter_mut() {
+            node.joint_handle = None;
+        }
         let ids: Vec<NodeId> = self.nodes.keys().collect();
         for id in ids {
             let Some(node) = self.nodes.get(id).cloned() else {
@@ -511,6 +616,51 @@ impl SceneWorld {
             }
         }
         self.query_pipeline.update(&self.collider_set);
+        self.rebuild_joints();
+    }
+
+    /// Creates Rapier joints for every node with a `JointComponent` whose
+    /// parent and child both have rigid bodies.
+    fn rebuild_joints(&mut self) {
+        let joint_nodes: Vec<(NodeId, JointComponent)> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| node.joint.as_ref().map(|joint| (id, joint.clone())))
+            .collect();
+        for (child_id, joint) in joint_nodes {
+            if let Some(handle) = self.nodes.get(child_id).and_then(|n| n.joint_handle) {
+                if self.impulse_joint_set.get(handle).is_some() {
+                    continue;
+                }
+            }
+            let parent_body = self
+                .nodes
+                .get(joint.parent)
+                .and_then(|node| node.rigid_body);
+            let child_body = self
+                .nodes
+                .get(child_id)
+                .and_then(|node| node.rigid_body);
+            let (Some(parent_body), Some(child_body)) = (parent_body, child_body) else {
+                if let Some(node) = self.nodes.get_mut(child_id) {
+                    node.joint_handle = None;
+                }
+                continue;
+            };
+            if parent_body == child_body {
+                log::warn!("Skipping joint with identical parent and child bodies");
+                continue;
+            }
+            let Some(data) = build_generic_joint(&joint) else {
+                continue;
+            };
+            let handle = self
+                .impulse_joint_set
+                .insert(parent_body, child_body, data, true);
+            if let Some(node) = self.nodes.get_mut(child_id) {
+                node.joint_handle = Some(handle);
+            }
+        }
     }
 
     /// Steps Rapier3D physics and syncs transforms back to scene nodes.
@@ -519,6 +669,15 @@ impl SceneWorld {
             return;
         }
         let clamped_dt = dt.clamp(1.0 / 240.0, 1.0 / 15.0);
+        let needs_joint_rebuild = self.nodes.iter().any(|(_, node)| {
+            node.joint.is_some()
+                && node
+                    .joint_handle
+                    .map_or(true, |handle| !self.impulse_joint_set.contains(handle))
+        });
+        if needs_joint_rebuild {
+            self.rebuild_joints();
+        }
         self.query_pipeline.update(&self.collider_set);
         let substeps = (clamped_dt * 60.0).ceil() as u32;
         if substeps == 1 {
@@ -814,6 +973,156 @@ impl SceneWorld {
         true
     }
 
+    fn dynamic_body_by_name(&mut self, name: &str) -> Option<&mut RigidBody> {
+        let id = self.find_node_by_name(name)?;
+        let handle = self.nodes[id].rigid_body?;
+        let body = self.rigid_body_set.get_mut(handle)?;
+        if !body.is_dynamic() {
+            return None;
+        }
+        Some(body)
+    }
+
+    /// Applies a persistent force to the first dynamic body named `name`.
+    pub fn apply_node_force_by_name(&mut self, name: &str, force: Vec3) -> bool {
+        if !force.is_finite() || force.abs().max_element() > 1.0e6 {
+            return false;
+        }
+        let Some(body) = self.dynamic_body_by_name(name) else {
+            return false;
+        };
+        body.add_force(vector![force.x, force.y, force.z], true);
+        true
+    }
+
+    /// Applies a persistent torque to the first dynamic body named `name`.
+    pub fn apply_node_torque_by_name(&mut self, name: &str, torque: Vec3) -> bool {
+        if !torque.is_finite() || torque.abs().max_element() > 1.0e6 {
+            return false;
+        }
+        let Some(body) = self.dynamic_body_by_name(name) else {
+            return false;
+        };
+        body.add_torque(vector![torque.x, torque.y, torque.z], true);
+        true
+    }
+
+    /// Applies an instantaneous impulse to the first dynamic body named `name`.
+    pub fn apply_node_impulse_by_name(&mut self, name: &str, impulse: Vec3) -> bool {
+        if !impulse.is_finite() || impulse.abs().max_element() > 1.0e4 {
+            return false;
+        }
+        let Some(body) = self.dynamic_body_by_name(name) else {
+            return false;
+        };
+        body.apply_impulse(vector![impulse.x, impulse.y, impulse.z], true);
+        true
+    }
+
+    /// Updates the motor target and PD gains of the joint on the node named `name`.
+    pub fn set_joint_motor_by_name(
+        &mut self,
+        name: &str,
+        target_pos: f32,
+        target_vel: f32,
+        stiffness: f32,
+        damping: f32,
+        max_force: f32,
+    ) -> bool {
+        if !target_pos.is_finite()
+            || target_pos.abs() > MAX_JOINT_TARGET
+            || !target_vel.is_finite()
+            || target_vel.abs() > MAX_JOINT_TARGET
+            || !stiffness.is_finite()
+            || !(0.0..=MAX_MOTOR_GAIN).contains(&stiffness)
+            || !damping.is_finite()
+            || !(0.0..=MAX_MOTOR_GAIN).contains(&damping)
+            || !max_force.is_finite()
+            || !(0.0..=MAX_MOTOR_GAIN).contains(&max_force)
+        {
+            return false;
+        }
+        let Some(id) = self.find_node_by_name(name) else {
+            return false;
+        };
+        let Some(joint) = self.nodes.get(id).and_then(|node| node.joint.clone()) else {
+            return false;
+        };
+        let axis = match joint.kind {
+            JointKind::Revolute { .. } => JointAxis::AngX,
+            JointKind::Prismatic { .. } => JointAxis::LinX,
+            JointKind::Spherical => JointAxis::AngX,
+            JointKind::Fixed => return false,
+        };
+        let Some(handle) = self.nodes[id].joint_handle else {
+            return false;
+        };
+        let Some(impulse_joint) = self.impulse_joint_set.get_mut(handle, true) else {
+            return false;
+        };
+        impulse_joint
+            .data
+            .set_motor(axis, target_pos, target_vel, stiffness, damping);
+        impulse_joint.data.set_motor_max_force(axis, max_force);
+        if let Some(component) = self.nodes.get_mut(id).and_then(|node| node.joint.as_mut()) {
+            component.motor = Some(JointMotor {
+                target_pos,
+                target_vel,
+                stiffness,
+                damping,
+                max_force,
+            });
+        }
+        true
+    }
+
+    /// Updates collider friction/restitution on the first node named `name`.
+    /// Values must be finite and within `0.0..=1.0`. Returns `false` when the
+    /// node is missing, has no physics component, or a value is invalid.
+    pub fn set_node_physics_params_by_name(
+        &mut self,
+        name: &str,
+        friction: Option<f32>,
+        restitution: Option<f32>,
+    ) -> bool {
+        let in_range =
+            |value: Option<f32>| value.map_or(true, |v| v.is_finite() && (0.0..=1.0).contains(&v));
+        if !in_range(friction) || !in_range(restitution) {
+            return false;
+        }
+        let Some(id) = self.find_node_by_name(name) else {
+            return false;
+        };
+        let Some(handle) = self.nodes.get(id).and_then(|node| node.rigid_body) else {
+            return false;
+        };
+        let Some(phys) = self.nodes.get_mut(id).and_then(|n| n.physics.as_mut()) else {
+            return false;
+        };
+        if let Some(friction) = friction {
+            phys.friction = friction;
+        }
+        if let Some(restitution) = restitution {
+            phys.restitution = restitution;
+        }
+        let colliders: Vec<ColliderHandle> = self
+            .rigid_body_set
+            .get(handle)
+            .map(|body| body.colliders().to_vec())
+            .unwrap_or_default();
+        for collider_handle in colliders {
+            if let Some(collider) = self.collider_set.get_mut(collider_handle) {
+                if let Some(friction) = friction {
+                    collider.set_friction(friction);
+                }
+                if let Some(restitution) = restitution {
+                    collider.set_restitution(restitution);
+                }
+            }
+        }
+        true
+    }
+
     /// Rebuilds the Rapier scene-query acceleration structure after direct
     /// scene mutations (for example scripted `set_node_translation_by_name` calls).
     pub fn refresh_queries(&mut self) {
@@ -1054,6 +1363,81 @@ impl SceneWorld {
     }
 }
 
+fn build_generic_joint(joint: &JointComponent) -> Option<GenericJoint> {
+    if validate_joint(joint).is_err() {
+        return None;
+    }
+    let anchor1 = point![
+        joint.local_anchor_parent.x,
+        joint.local_anchor_parent.y,
+        joint.local_anchor_parent.z
+    ];
+    let anchor2 = point![
+        joint.local_anchor_child.x,
+        joint.local_anchor_child.y,
+        joint.local_anchor_child.z
+    ];
+    let limits = joint.limits.map(|l| [l[0], l[1]]);
+    let motor = joint.motor.as_ref();
+    let data = match &joint.kind {
+        JointKind::Revolute { axis } => {
+            let unit = UnitVector::new_normalize(vector![axis.x, axis.y, axis.z]);
+            let mut builder = RevoluteJointBuilder::new(unit)
+                .local_anchor1(anchor1)
+                .local_anchor2(anchor2)
+                .motor_model(MotorModel::ForceBased);
+            if let Some(limits) = limits {
+                builder = builder.limits(limits);
+            }
+            if let Some(motor) = motor {
+                builder = builder
+                    .motor(
+                        motor.target_pos,
+                        motor.target_vel,
+                        motor.stiffness,
+                        motor.damping,
+                    )
+                    .motor_max_force(motor.max_force);
+            }
+            GenericJoint::from(builder)
+        }
+        JointKind::Prismatic { axis } => {
+            let unit = UnitVector::new_normalize(vector![axis.x, axis.y, axis.z]);
+            let mut builder = PrismaticJointBuilder::new(unit)
+                .local_anchor1(anchor1)
+                .local_anchor2(anchor2)
+                .motor_model(MotorModel::ForceBased);
+            if let Some(limits) = limits {
+                builder = builder.limits(limits);
+            }
+            if let Some(motor) = motor {
+                builder = builder
+                    .set_motor(
+                        motor.target_pos,
+                        motor.target_vel,
+                        motor.stiffness,
+                        motor.damping,
+                    )
+                    .motor_max_force(motor.max_force);
+            }
+            GenericJoint::from(builder)
+        }
+        JointKind::Spherical => {
+            let builder = SphericalJointBuilder::new()
+                .local_anchor1(anchor1)
+                .local_anchor2(anchor2);
+            GenericJoint::from(builder)
+        }
+        JointKind::Fixed => {
+            let builder = FixedJointBuilder::new()
+                .local_anchor1(anchor1)
+                .local_anchor2(anchor2);
+            GenericJoint::from(builder)
+        }
+    };
+    Some(data)
+}
+
 fn ray_aabb(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3) -> Option<f32> {
     let mut tmin = 0.0f32;
     let mut tmax = f32::MAX;
@@ -1192,6 +1576,39 @@ fn validate_snapshot(snap: &SceneSnapshot) -> Result<(), SceneError> {
                     id
                 ))
             })?;
+        }
+        if let Some(lidar) = &node.lidar_3d {
+            validate_lidar_3d(lidar).map_err(|error| {
+                SceneError::InvalidScene(format!(
+                    "node {:?} has an invalid 3D lidar: {error}",
+                    id
+                ))
+            })?;
+        }
+        if let Some(camera) = &node.depth_camera {
+            validate_depth_camera(camera).map_err(|error| {
+                SceneError::InvalidScene(format!(
+                    "node {:?} has an invalid depth camera: {error}",
+                    id
+                ))
+            })?;
+        }
+        if let Some(joint) = &node.joint {
+            validate_joint(joint).map_err(|error| {
+                SceneError::InvalidScene(format!("node {:?} has an invalid joint: {error}", id))
+            })?;
+            if !snap.nodes.contains_key(joint.parent) {
+                return Err(SceneError::InvalidScene(format!(
+                    "node {:?} joint references a missing parent",
+                    id
+                )));
+            }
+            if joint.parent == id {
+                return Err(SceneError::InvalidScene(format!(
+                    "node {:?} joint references itself as parent",
+                    id
+                )));
+            }
         }
 
         if id != snap.root {
@@ -1399,5 +1816,156 @@ mod tests {
         ));
         assert!(world.nodes.contains_key(existing));
         assert_eq!(world.nodes[existing].transform.rotation, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn revolute_joint_motor_steps_child_body() {
+        let mut world = SceneWorld::new();
+        world.gravity = vector![0.0, 0.0, 0.0];
+        let base = world.spawn_node("Base", None);
+        world.nodes[base].physics = Some(PhysicsComponent {
+            body_type: PhysicsBodyType::Static,
+            half_extents: Vec3::splat(0.25),
+            ..Default::default()
+        });
+        let link = world.spawn_node("Link", None);
+        world.nodes[link].transform.translation = Vec3::new(1.0, 0.0, 0.0);
+        world.nodes[link].physics = Some(PhysicsComponent {
+            body_type: PhysicsBodyType::Dynamic,
+            half_extents: Vec3::new(0.5, 0.25, 0.25),
+            ..Default::default()
+        });
+        world.nodes[link].joint = Some(JointComponent {
+            parent: base,
+            kind: JointKind::Revolute { axis: Vec3::Y },
+            local_anchor_parent: Vec3::new(1.0, 0.0, 0.0),
+            local_anchor_child: Vec3::ZERO,
+            limits: None,
+            motor: Some(JointMotor {
+                target_pos: 1.0,
+                target_vel: 0.0,
+                stiffness: 100.0,
+                damping: 10.0,
+                max_force: 1000.0,
+            }),
+        });
+        world.rebuild_physics();
+        assert_eq!(world.impulse_joint_set.len(), 1);
+
+        for _ in 0..120 {
+            world.step_physics(1.0 / 60.0);
+        }
+        let (_, angle) = world.nodes[link].transform.rotation.to_axis_angle();
+        assert!(angle.abs() > 0.1, "joint motor did not rotate the link: {angle}");
+
+        assert!(world.set_joint_motor_by_name("Link", -1.0, 0.0, 100.0, 10.0, 1000.0));
+        assert!(!world.set_joint_motor_by_name("Missing", 0.0, 0.0, 1.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn invalid_joint_components_are_rejected_by_snapshot_validation() {
+        let mut world = SceneWorld::new();
+        let parent = world.spawn_node("Parent", None);
+        let child = world.spawn_node("Child", None);
+        world.nodes[child].joint = Some(JointComponent {
+            parent,
+            kind: JointKind::Revolute { axis: Vec3::ZERO },
+            local_anchor_parent: Vec3::ZERO,
+            local_anchor_child: Vec3::ZERO,
+            limits: None,
+            motor: None,
+        });
+        assert!(world.try_restore(world.snapshot()).is_err());
+
+        world.nodes[child].joint = Some(JointComponent {
+            parent,
+            kind: JointKind::Revolute { axis: Vec3::Y },
+            local_anchor_parent: Vec3::ZERO,
+            local_anchor_child: Vec3::ZERO,
+            limits: Some([1.0, -1.0]),
+            motor: None,
+        });
+        assert!(world.try_restore(world.snapshot()).is_err());
+
+        world.nodes[child].joint = Some(JointComponent {
+            parent,
+            kind: JointKind::Prismatic { axis: Vec3::X },
+            local_anchor_parent: Vec3::ZERO,
+            local_anchor_child: Vec3::ZERO,
+            limits: None,
+            motor: Some(JointMotor {
+                target_pos: 0.0,
+                target_vel: 0.0,
+                stiffness: -1.0,
+                damping: 0.0,
+                max_force: 10.0,
+            }),
+        });
+        assert!(world.try_restore(world.snapshot()).is_err());
+    }
+
+    #[test]
+    fn contact_sensor_detects_box_landing_on_floor() {
+        let mut world = SceneWorld::new();
+        let floor = world.spawn_node("Floor", None);
+        world.nodes[floor].transform.translation = Vec3::new(0.0, -0.5, 0.0);
+        world.nodes[floor].physics = Some(PhysicsComponent {
+            body_type: PhysicsBodyType::Static,
+            half_extents: Vec3::new(5.0, 0.5, 5.0),
+            ..Default::default()
+        });
+        let box_node = world.spawn_node("Box", None);
+        world.nodes[box_node].transform.translation = Vec3::new(0.0, 1.5, 0.0);
+        world.nodes[box_node].physics = Some(PhysicsComponent {
+            body_type: PhysicsBodyType::Dynamic,
+            half_extents: Vec3::splat(0.5),
+            ..Default::default()
+        });
+        world.rebuild_physics();
+        assert!(!world.is_in_contact(box_node));
+
+        for _ in 0..180 {
+            world.step_physics(1.0 / 60.0);
+        }
+        assert!(world.is_in_contact(box_node));
+        let contacts = world.contacts(box_node);
+        assert!(!contacts.is_empty());
+        assert!(contacts.iter().any(|c| c.other == Some(floor)));
+        assert!(contacts.iter().any(|c| c.total_impulse > 0.0));
+        assert!(contacts.iter().any(|c| c.normal.y.abs() > 0.8));
+    }
+
+    #[test]
+    fn load_urdf_str_parses_two_link_arm_with_revolute_joint() {
+        let urdf = r#"<?xml version="1.0"?>
+<robot name="arm">
+  <link name="base_link">
+    <collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision>
+  </link>
+  <link name="upper_arm">
+    <collision><geometry><box size="0.2 0.2 1.0"/></geometry></collision>
+  </link>
+  <joint name="shoulder" type="revolute">
+    <parent link="base_link"/>
+    <child link="upper_arm"/>
+    <origin xyz="0 0 0.2" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.57" upper="1.57" effort="10" velocity="1"/>
+  </joint>
+</robot>"#;
+        let world = load_urdf_str(urdf).unwrap();
+        let base = world.find_node_by_name("base_link").unwrap();
+        let arm = world.find_node_by_name("upper_arm").unwrap();
+        assert_eq!(
+            world.nodes[arm].transform.translation,
+            Vec3::new(0.0, 0.0, 0.2)
+        );
+        let joint = world.nodes[arm].joint.as_ref().unwrap();
+        assert_eq!(joint.parent, base);
+        assert!(
+            matches!(joint.kind, JointKind::Revolute { axis } if (axis - Vec3::Y).length() < 1e-6)
+        );
+        assert_eq!(joint.limits, Some([-1.57, 1.57]));
+        assert_eq!(world.impulse_joint_set.len(), 1);
     }
 }

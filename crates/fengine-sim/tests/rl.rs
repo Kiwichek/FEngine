@@ -142,6 +142,68 @@ fn reset_episode_without_scripts_restores_the_initial_scene() {
 }
 
 #[test]
+fn seed_round_trips_and_survives_reset() {
+    let mut world = World::new().unwrap();
+    assert_eq!(world.seed(), 0);
+    world.set_seed(42);
+    assert_eq!(world.seed(), 42);
+    world.reset_episode();
+    assert_eq!(world.seed(), 42);
+}
+
+#[test]
+fn step_n_advances_tick_by_frame_skip() {
+    let mut world = World::new().unwrap();
+    let report = world.step_n(FIXED_DT, 4);
+    assert_eq!(report.tick, 4);
+    assert_eq!(world.tick(), 4);
+    assert!((world.elapsed() - 4.0 * f64::from(FIXED_DT)).abs() < 1e-9);
+
+    let report = world.step_n(FIXED_DT, 0);
+    assert_eq!(report.tick, 4);
+    assert_eq!(world.tick(), 4);
+
+    let report = world.step_n(f32::NAN, 3);
+    assert!(report.rejected);
+    assert_eq!(world.tick(), 4);
+}
+
+#[test]
+fn set_node_physics_params_updates_collider_and_rejects_invalid() {
+    let mut scene = SceneWorld::new();
+    let node = scene.spawn_node("Box", None);
+    scene.nodes[node].physics = Some(PhysicsComponent::default());
+    scene.rebuild_physics();
+    let mut world = World::with_scene(scene).unwrap();
+
+    assert!(world.set_node_physics_params_by_name("Box", Some(0.9), Some(0.1)));
+    let phys = world.scene.nodes[node].physics.as_ref().unwrap();
+    assert_eq!(phys.friction, 0.9);
+    assert_eq!(phys.restitution, 0.1);
+    let handle = world.scene.nodes[node].rigid_body.unwrap();
+    let collider_handle = world.scene.rigid_body_set[handle].colliders()[0];
+    let collider = &world.scene.collider_set[collider_handle];
+    assert!((collider.friction() - 0.9).abs() < 1e-6);
+    assert!((collider.restitution() - 0.1).abs() < 1e-6);
+
+    assert!(world.set_node_physics_params_by_name("Box", None, Some(0.75)));
+    let phys = world.scene.nodes[node].physics.as_ref().unwrap();
+    assert_eq!(phys.friction, 0.9);
+    assert_eq!(phys.restitution, 0.75);
+    let collider = &world.scene.collider_set[collider_handle];
+    assert!((collider.friction() - 0.9).abs() < 1e-6);
+    assert!((collider.restitution() - 0.75).abs() < 1e-6);
+
+    assert!(!world.set_node_physics_params_by_name("Box", Some(-0.1), None));
+    assert!(!world.set_node_physics_params_by_name("Box", Some(f32::NAN), None));
+    assert!(!world.set_node_physics_params_by_name("Box", None, Some(1.5)));
+    assert!(!world.set_node_physics_params_by_name("Missing", Some(0.5), None));
+    let phys = world.scene.nodes[node].physics.as_ref().unwrap();
+    assert_eq!(phys.friction, 0.9);
+    assert_eq!(phys.restitution, 0.75);
+}
+
+#[test]
 fn capture_initial_state_defines_the_reset_point() {
     let mut world = World::new().unwrap();
     let node = world.scene.spawn_node("Box", None);

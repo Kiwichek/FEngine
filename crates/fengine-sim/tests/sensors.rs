@@ -1,6 +1,7 @@
 use fengine_math::Vec3;
 use fengine_scene::{
-    PhysicsBodyType, PhysicsComponent, RaycastSensorComponent, SceneWorld, StateExtractorComponent,
+    DepthCameraComponent, ImuComponent, Lidar3dComponent, PhysicsBodyType, PhysicsComponent,
+    RaycastSensorComponent, SceneWorld, StateExtractorComponent,
 };
 use fengine_sim::{Scenario, World, FIXED_DT};
 
@@ -139,4 +140,78 @@ fn scenario_resets_an_episode_to_the_initial_observation() {
     // Resetting an RL episode is just spawning a fresh world from the scenario.
     let reset = scenario.spawn().unwrap();
     assert_eq!(reset.observe(node), start);
+}
+
+#[test]
+fn world_lidar_3d_wrapper_returns_grid_distances() {
+    let mut scene = SceneWorld::new();
+    static_box(
+        &mut scene,
+        "Wall",
+        Vec3::new(0.0, 0.0, -4.0),
+        Vec3::new(2.0, 2.0, 0.5),
+    );
+    let lidar = scene.spawn_node("Lidar", None);
+    scene.nodes[lidar].lidar_3d = Some(Lidar3dComponent {
+        horizontal_rays: 4,
+        vertical_rings: 2,
+        horizontal_fov_degrees: 360.0,
+        vertical_fov_degrees: 0.0,
+        max_distance: 20.0,
+        origin_offset: Vec3::ZERO,
+    });
+    scene.rebuild_physics();
+
+    let world = World::with_scene(scene).unwrap();
+    let ranges = world.lidar_3d_distances(lidar);
+    assert_eq!(ranges.len(), 4 * 2);
+    assert!(ranges.iter().any(|&d| (d - 3.5).abs() < 1e-3), "{ranges:?}");
+}
+
+#[test]
+fn world_depth_camera_wrapper_returns_row_major_buffer() {
+    let mut scene = SceneWorld::new();
+    static_box(
+        &mut scene,
+        "Wall",
+        Vec3::new(0.0, 0.0, -4.0),
+        Vec3::new(2.0, 2.0, 0.5),
+    );
+    let camera = scene.spawn_node("Camera", None);
+    scene.nodes[camera].depth_camera = Some(DepthCameraComponent {
+        width: 3,
+        height: 3,
+        fov_degrees: 45.0,
+        max_distance: 10.0,
+        origin_offset: Vec3::ZERO,
+    });
+    scene.rebuild_physics();
+
+    let world = World::with_scene(scene).unwrap();
+    let depth = world.depth_camera(camera);
+    assert_eq!(depth.len(), 9);
+    let center = depth[4];
+    assert!(center > 3.0 && center < 4.5, "{depth:?}");
+    assert_eq!(world.segmentation_camera(camera).len(), 9);
+}
+
+#[test]
+fn world_imu_wrapper_reads_gravity_after_stepping() {
+    let mut scene = SceneWorld::new();
+    let node = scene.spawn_node("Imu", None);
+    scene.nodes[node].physics = Some(PhysicsComponent::default());
+    scene.nodes[node].imu = Some(ImuComponent::default());
+
+    let mut world = World::with_scene(scene).unwrap();
+    let reading = world.imu_reading(node).unwrap();
+    assert!(
+        (reading.accel - Vec3::new(0.0, -9.81, 0.0)).length() < 1e-4,
+        "{reading:?}"
+    );
+    for _ in 0..30 {
+        world.step(FIXED_DT);
+    }
+    let reading = world.imu_reading(node).unwrap();
+    assert!(reading.accel.is_finite() && reading.gyro.is_finite());
+    assert!(world.joint_state(node).is_none());
 }

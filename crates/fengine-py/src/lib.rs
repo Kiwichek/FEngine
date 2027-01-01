@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 use serde::Deserialize;
 
+use fengine_math::Vec3;
 use fengine_sim::{Scenario, World};
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -119,19 +120,37 @@ struct PyVecEnv {
     dt: f32,
     num_envs: usize,
     prev_reward: Vec<f32>,
+    frame_skip: usize,
+    max_episode_steps: Option<usize>,
+    episode_steps: Vec<usize>,
 }
 
 #[pymethods]
 impl PyVecEnv {
     /// Creates a `VecEnv` from a `project.fproj` path or its containing directory.
     #[new]
-    #[pyo3(signature = (project_path, num_envs = 1, dt = 1.0 / 60.0))]
-    fn new(project_path: &str, num_envs: usize, dt: f32) -> PyResult<Self> {
+    #[pyo3(signature = (project_path, num_envs = 1, dt = 1.0 / 60.0, frame_skip = 1, max_episode_steps = None, seed = None))]
+    fn new(
+        project_path: &str,
+        num_envs: usize,
+        dt: f32,
+        frame_skip: usize,
+        max_episode_steps: Option<usize>,
+        seed: Option<u64>,
+    ) -> PyResult<Self> {
         if num_envs == 0 {
             return Err(PyValueError::new_err("num_envs must be at least 1"));
         }
         if !dt.is_finite() || dt <= 0.0 {
             return Err(PyValueError::new_err("dt must be a finite positive number"));
+        }
+        if frame_skip == 0 {
+            return Err(PyValueError::new_err("frame_skip must be at least 1"));
+        }
+        if max_episode_steps == Some(0) {
+            return Err(PyValueError::new_err(
+                "max_episode_steps must be at least 1",
+            ));
         }
 
         let scenario =
@@ -150,6 +169,12 @@ impl PyVecEnv {
             ));
         }
 
+        if let Some(base_seed) = seed {
+            for (index, world) in worlds.iter_mut().enumerate() {
+                world.set_seed(base_seed.wrapping_add(index as u64));
+            }
+        }
+
         worlds
             .par_iter_mut()
             .for_each(|world| world.reset_episode());
@@ -162,6 +187,9 @@ impl PyVecEnv {
             dt,
             num_envs,
             prev_reward,
+            frame_skip,
+            max_episode_steps,
+            episode_steps: vec![0; num_envs],
         })
     }
 
@@ -185,40 +213,206 @@ impl PyVecEnv {
         self.dt
     }
 
+    #[getter]
+    fn frame_skip(&self) -> usize {
+        self.frame_skip
+    }
+
+    #[getter]
+    fn max_episode_steps(&self) -> Option<usize> {
+        self.max_episode_steps
+    }
+
     /// Resets all worlds and returns `(num_envs, obs_dim)` float32 observations.
-    fn reset<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    /// When `seed` is given, env `i` is seeded with `seed.wrapping_add(i)`.
+    #[pyo3(signature = (seed = None))]
+    fn reset<'py>(
+        &mut self,
+        py: Python<'py>,
+        seed: Option<u64>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let num_envs = self.num_envs;
         let obs_dim = self.obs_dim;
         let mut obs_buf = vec![0.0f32; num_envs * obs_dim];
         let mut prev_reward = std::mem::take(&mut self.prev_reward);
+        let mut episode_steps = std::mem::take(&mut self.episode_steps);
         let worlds = &mut self.worlds;
-        let (obs_buf, prev_reward) = py.detach(move || {
+        let (obs_buf, prev_reward, episode_steps) = py.detach(move || {
             worlds
                 .par_iter_mut()
                 .zip(obs_buf.par_chunks_mut(obs_dim))
                 .zip(prev_reward.par_iter_mut())
-                .for_each(|((world, row), prev_slot)| {
-                    world.reset_episode();
-                    *prev_slot = world.reward();
-                    fill_observation(world, row);
-                });
-            (obs_buf, prev_reward)
+                .zip(episode_steps.par_iter_mut())
+                .enumerate()
+                .for_each(
+                    |(index, (((world, row), prev_slot), steps_slot))| {
+                        if let Some(base_seed) = seed {
+                            world.set_seed(base_seed.wrapping_add(index as u64));
+                        }
+                        world.reset_episode();
+                        *prev_slot = world.reward();
+                        *steps_slot = 0;
+                        fill_observation(world, row);
+                    },
+                );
+            (obs_buf, prev_reward, episode_steps)
         });
         self.prev_reward = prev_reward;
+        self.episode_steps = episode_steps;
         obs_to_numpy(py, obs_buf, num_envs, obs_dim)
     }
 
-    /// Steps all worlds with `(num_envs, action_dim)` float32 actions; auto-resets done envs.
-    #[pyo3(signature = (actions))]
+    /// Steps all worlds with `(num_envs, action_dim)` float32 actions;
+    /// auto-resets envs that terminate or truncate.
+    #[pyo3(signature = (actions, frame_skip = None))]
     fn step<'py>(
         &mut self,
         py: Python<'py>,
         actions: PyReadonlyArray2<'py, f32>,
+        frame_skip: Option<usize>,
     ) -> PyResult<(
         Bound<'py, PyArray2<f32>>,
         Bound<'py, PyArray1<f32>>,
         Bound<'py, PyArray1<bool>>,
     )> {
+        let frame_skip = self.resolve_frame_skip(frame_skip)?;
+        let (obs_buf, reward_buf, terminated, truncated) =
+            self.step_raw(py, actions, frame_skip)?;
+        let dones: Vec<bool> = terminated
+            .iter()
+            .zip(&truncated)
+            .map(|(t, tr)| t || tr)
+            .collect();
+        let observations = obs_to_numpy(py, obs_buf, self.num_envs, self.obs_dim)?;
+        let rewards = PyArray1::from_vec(py, reward_buf);
+        let dones = PyArray1::from_vec(py, dones);
+        Ok((observations, rewards, dones))
+    }
+
+    /// Gymnasium-style step returning `(obs, rewards, terminated, truncated)`.
+    #[pyo3(signature = (actions, frame_skip = None))]
+    fn step_gym<'py>(
+        &mut self,
+        py: Python<'py>,
+        actions: PyReadonlyArray2<'py, f32>,
+        frame_skip: Option<usize>,
+    ) -> PyResult<(
+        Bound<'py, PyArray2<f32>>,
+        Bound<'py, PyArray1<f32>>,
+        Bound<'py, PyArray1<bool>>,
+        Bound<'py, PyArray1<bool>>,
+    )> {
+        let frame_skip = self.resolve_frame_skip(frame_skip)?;
+        let (obs_buf, reward_buf, terminated, truncated) =
+            self.step_raw(py, actions, frame_skip)?;
+        let observations = obs_to_numpy(py, obs_buf, self.num_envs, self.obs_dim)?;
+        let rewards = PyArray1::from_vec(py, reward_buf);
+        let terminated = PyArray1::from_vec(py, terminated);
+        let truncated = PyArray1::from_vec(py, truncated);
+        Ok((observations, rewards, terminated, truncated))
+    }
+
+    /// Teleports a node in one env, bypassing Luau.
+    fn set_node_translation(
+        &mut self,
+        env_idx: usize,
+        name: &str,
+        x: f32,
+        y: f32,
+        z: f32,
+    ) -> PyResult<bool> {
+        let world = self.world_mut(env_idx)?;
+        Ok(world
+            .scene
+            .set_node_translation_by_name(name, Vec3::new(x, y, z)))
+    }
+
+    /// Sets the linear velocity of a dynamic node in one env, bypassing Luau.
+    fn set_node_velocity(
+        &mut self,
+        env_idx: usize,
+        name: &str,
+        vx: f32,
+        vy: f32,
+        vz: f32,
+    ) -> PyResult<bool> {
+        let world = self.world_mut(env_idx)?;
+        Ok(world
+            .scene
+            .set_node_linear_velocity_by_name(name, Vec3::new(vx, vy, vz)))
+    }
+
+    /// Applies a persistent force to a dynamic node in one env, bypassing Luau.
+    fn apply_force(
+        &mut self,
+        env_idx: usize,
+        name: &str,
+        fx: f32,
+        fy: f32,
+        fz: f32,
+    ) -> PyResult<bool> {
+        let world = self.world_mut(env_idx)?;
+        Ok(world.apply_force_by_name(name, Vec3::new(fx, fy, fz)))
+    }
+
+    /// Applies an instantaneous impulse to a dynamic node in one env, bypassing Luau.
+    fn apply_impulse(
+        &mut self,
+        env_idx: usize,
+        name: &str,
+        ix: f32,
+        iy: f32,
+        iz: f32,
+    ) -> PyResult<bool> {
+        let world = self.world_mut(env_idx)?;
+        Ok(world.apply_impulse_by_name(name, Vec3::new(ix, iy, iz)))
+    }
+
+    /// Updates collider friction/restitution on a node in one env, bypassing Luau.
+    #[pyo3(signature = (env_idx, name, friction = None, restitution = None))]
+    fn set_node_physics_params(
+        &mut self,
+        env_idx: usize,
+        name: &str,
+        friction: Option<f32>,
+        restitution: Option<f32>,
+    ) -> PyResult<bool> {
+        let world = self.world_mut(env_idx)?;
+        Ok(world.set_node_physics_params_by_name(name, friction, restitution))
+    }
+
+    fn observe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let mut obs_buf = vec![0.0f32; self.num_envs * self.obs_dim];
+        for (world, row) in self.worlds.iter().zip(obs_buf.chunks_mut(self.obs_dim)) {
+            fill_observation(world, row);
+        }
+        obs_to_numpy(py, obs_buf, self.num_envs, self.obs_dim)
+    }
+}
+
+impl PyVecEnv {
+    fn world_mut(&mut self, env_idx: usize) -> PyResult<&mut World> {
+        let num_envs = self.num_envs;
+        self.worlds.get_mut(env_idx).ok_or_else(|| {
+            PyValueError::new_err(format!("env_idx {env_idx} out of range (num_envs = {num_envs})"))
+        })
+    }
+
+    fn resolve_frame_skip(&self, frame_skip: Option<usize>) -> PyResult<usize> {
+        let resolved = frame_skip.unwrap_or(self.frame_skip);
+        if resolved == 0 {
+            return Err(PyValueError::new_err("frame_skip must be at least 1"));
+        }
+        Ok(resolved)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn step_raw<'py>(
+        &mut self,
+        py: Python<'py>,
+        actions: PyReadonlyArray2<'py, f32>,
+        frame_skip: usize,
+    ) -> PyResult<(Vec<f32>, Vec<f32>, Vec<bool>, Vec<bool>)> {
         let num_envs = self.num_envs;
         let obs_dim = self.obs_dim;
         let shape = actions.shape();
@@ -234,56 +428,67 @@ impl PyVecEnv {
             .map_err(|error| PyValueError::new_err(format!("actions must be contiguous: {error}")))?
             .to_vec();
         let dt = self.dt;
+        let max_episode_steps = self.max_episode_steps;
 
         let mut obs_buf = vec![0.0f32; num_envs * obs_dim];
         let mut reward_buf = vec![0.0f32; num_envs];
-        let mut done_buf = vec![false; num_envs];
+        let mut terminated = vec![false; num_envs];
+        let mut truncated = vec![false; num_envs];
         let mut prev_reward = std::mem::take(&mut self.prev_reward);
+        let mut episode_steps = std::mem::take(&mut self.episode_steps);
         let worlds = &mut self.worlds;
-        let (obs_buf, reward_buf, done_buf, prev_reward) = py.detach(move || {
-            worlds
-                .par_iter_mut()
-                .zip(obs_buf.par_chunks_mut(obs_dim))
-                .zip(reward_buf.par_iter_mut())
-                .zip(done_buf.par_iter_mut())
-                .zip(prev_reward.par_iter_mut())
-                .enumerate()
-                .for_each(
-                    |(index, ((((world, obs_row), reward_slot), done_slot), prev_slot))| {
-                        let begin = index * action_dim;
-                        let action_row = &actions_flat[begin..begin + action_dim];
-                        world.apply_action(action_row);
-                        world.step(dt);
-                        let total_reward = world.reward();
-                        *reward_slot = total_reward - *prev_slot;
-                        let done = world.done();
-                        *done_slot = done;
-                        if done {
-                            world.reset_episode();
-                            *prev_slot = world.reward();
-                        } else {
-                            *prev_slot = total_reward;
-                        }
-                        fill_observation(world, obs_row);
-                    },
-                );
-            (obs_buf, reward_buf, done_buf, prev_reward)
-        });
+        let (obs_buf, reward_buf, terminated, truncated, prev_reward, episode_steps) =
+            py.detach(move || {
+                worlds
+                    .par_iter_mut()
+                    .zip(episode_steps.par_iter_mut())
+                    .zip(obs_buf.par_chunks_mut(obs_dim))
+                    .zip(reward_buf.par_iter_mut())
+                    .zip(terminated.par_iter_mut())
+                    .zip(truncated.par_iter_mut())
+                    .zip(prev_reward.par_iter_mut())
+                    .enumerate()
+                    .for_each(
+                        |(
+                            index,
+                            (
+                                (((((world, steps), obs_row), reward_slot), term_slot), trunc_slot),
+                                prev_slot,
+                            ),
+                        )| {
+                            let begin = index * action_dim;
+                            world.apply_action(&actions_flat[begin..begin + action_dim]);
+                            world.step_n(dt, frame_skip);
+                            let total_reward = world.reward();
+                            *reward_slot = total_reward - *prev_slot;
+                            *steps += 1;
+                            let done = world.done();
+                            let cut = max_episode_steps.is_some_and(|max| *steps >= max);
+                            *term_slot = done;
+                            *trunc_slot = cut;
+                            if done || cut {
+                                world.reset_episode();
+                                *steps = 0;
+                                *prev_slot = world.reward();
+                            } else {
+                                *prev_slot = total_reward;
+                            }
+                            fill_observation(world, obs_row);
+                        },
+                    );
+                (
+                    obs_buf,
+                    reward_buf,
+                    terminated,
+                    truncated,
+                    prev_reward,
+                    episode_steps,
+                )
+            });
         self.action_dim = Some(action_dim);
         self.prev_reward = prev_reward;
-
-        let observations = obs_to_numpy(py, obs_buf, num_envs, obs_dim)?;
-        let rewards = PyArray1::from_vec(py, reward_buf);
-        let dones = PyArray1::from_vec(py, done_buf);
-        Ok((observations, rewards, dones))
-    }
-
-    fn observe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let mut obs_buf = vec![0.0f32; self.num_envs * self.obs_dim];
-        for (world, row) in self.worlds.iter().zip(obs_buf.chunks_mut(self.obs_dim)) {
-            fill_observation(world, row);
-        }
-        obs_to_numpy(py, obs_buf, self.num_envs, self.obs_dim)
+        self.episode_steps = episode_steps;
+        Ok((obs_buf, reward_buf, terminated, truncated))
     }
 }
 

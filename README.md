@@ -23,12 +23,16 @@ headless vectorised environments that run on every CPU core with no window and n
 - [Crates — architecture at a glance](#crates--architecture-at-a-glance)
 - [The simulation core: `fengine-sim`](#the-simulation-core-fengine-sim)
 - [Sensors and observations](#sensors-and-observations)
+- [Robotics sensors and sim-to-real](#robotics-sensors-and-sim-to-real)
+- [Minimal URDF importer](#minimal-urdf-importer)
 - [Reinforcement-learning episodes in Luau](#reinforcement-learning-episodes-in-luau)
 - [Python vectorised environments: `fengine-py`](#python-vectorised-environments-fengine-py)
+- [ML / RL ecosystem and reproducibility](#ml--rl-ecosystem-and-reproducibility)
 - [Headless runner: `fengine-headless`](#headless-runner-fengine-headless)
 - [Scripting (Luau)](#scripting-luau)
 - [Rendering: `fengine-rhi` (Vulkan / Metal)](#rendering-fengine-rhi-vulkan--metal)
 - [Physics (Rapier3D)](#physics-rapier3d)
+- [Joints, forces and contact sensing](#joints-forces-and-contact-sensing)
 - [Animation (ozz) and morph targets](#animation-ozz-and-morph-targets)
 - [Editor](#editor)
 - [Player and export](#player-and-export)
@@ -119,7 +123,7 @@ All third-party dependencies are vendored offline in `libs/` and resolved throug
 | `fengine-math` | core | `glam` re-exports, `Transform` (translation/rotation/scale), Euler helpers, serde support. |
 | `fengine-vfs` | core | Virtual file system (`vfs`), project manifest `.fproj` (`FEngineProject`), asset browser helpers, `HotReloadWatcher` (notify), mmap-based reads. |
 | `fengine-script` | core | Luau runtime via `mlua` (`luau` + `serde` + `send`), `ScriptEngine`, sandbox limits, `engine.*` API, script command queue. |
-| `fengine-scene` | core | `SceneWorld` (slotmap node graph), components (mesh, light, physics, sensors, skeleton), `.fscene.json` load/save, glTF import, mesh generation, ozz animation player, glTF→ozz baker, GPU skinning palette builder. |
+| `fengine-scene` | core | `SceneWorld` (slotmap node graph), components (mesh, light, physics, joints, sensors, skeleton), `.fscene.json` load/save, glTF import, minimal URDF importer, mesh generation, ozz animation player, glTF→ozz baker, GPU skinning palette builder. |
 | `fengine-sim` | **sim core** | Headless `World` + `Scenario`: scripts → animations → physics → transform sync. No window, no GPU, no audio. |
 | `fengine-rhi` | render | Render hardware interface: Vulkan backend (`ash` + `ash-window`) on Windows/Android/Linux, Metal backend (`objc2-metal`) on macOS/iOS, WGSL→SPIR-V/MSL translation via `naga`, scene pass (PBR-ish shading, skinning, morph targets), egui pass. |
 | `fengine-ui` | render | `UiSystem` wrapping `egui::Context` + `egui-winit`, produces tessellated primitives/texture deltas for the RHI. |
@@ -169,6 +173,10 @@ world.advance(1.0, FIXED_DT);      // 60 fixed steps
   sampling → Rapier3D physics step → transform sync. `dt` must be finite and `> 0`,
   otherwise the step is rejected (`StepReport::rejected`).
 - `World::advance(seconds, dt)` repeats fixed steps and returns the step count.
+- `World::step_n(dt, steps)` is action repeat / frame skip: it steps `steps` times,
+  stops early on a rejected step, and returns the final `StepReport`.
+- `World::seed()` / `World::set_seed(seed)` hold the per-world seed used by the
+  Python bridge for reproducible env seeding.
 - `World` exposes `scene`, `script`, `physics_paused` and `scripts_paused` — the same
   state the editor and the player drive through `EngineContext`.
 - `World::tick()` / `World::elapsed()` are rewound by `reset_episode()`.
@@ -210,6 +218,54 @@ Sensor validation is explicit: `fengine_scene::validate_raycast_sensor` rejects
 out-of-range settings, and `SceneWorld::raycast_sensor` returns
 `Vec<RaycastSensorRay>` (origin, direction, distance, hit) for visualisation.
 
+## Robotics sensors and sim-to-real
+
+`fengine-scene` also ships headless robotics sensors (components serialized in the
+scene JSON, read through `fengine-sim`):
+
+- **`Lidar3dComponent`** — spinning 3D lidar ray grid (`horizontal_rays`,
+  `vertical_rings`, `horizontal_fov_degrees`, `vertical_fov_degrees`,
+  `max_distance`, `origin_offset`). `world.lidar_3d_distances(node)` returns
+  ring-major distances (`max_distance` on miss); `validate_lidar_3d` enforces the
+  ray limits (max 1 048 576 rays, 4 096 horizontal rays, 512 rings).
+- **`DepthCameraComponent`** — headless depth / segmentation camera (`width`,
+  `height`, `fov_degrees`, `max_distance`, `origin_offset`; defaults 64×48, 90°).
+  `world.depth_camera(node)` returns a row-major `Vec<f32>` depth buffer and
+  `world.segmentation_camera(node)` a row-major `Vec<u32>` of ids (`0` on miss,
+  node index + 1 on hit). `validate_depth_camera` caps dimensions at 1024.
+- **`ImuComponent` / `ImuReading`** — accelerometer and gyroscope in the node's
+  local frame (`include_gravity`, default `true`);
+  `world.imu_reading(node) -> Option<ImuReading>` with `accel: Vec3` and
+  `gyro: Vec3`.
+- **`joint_state(node)`** — `(position_or_angle, velocity)` for a node carrying a
+  revolute or prismatic joint (`None` otherwise).
+- **`SensorNoiseConfig` / `SensorNoiseModel`** — deterministic sim-to-real
+  corruption with `gaussian_std`, `bias_drift_rate`, `dropout_prob` and
+  `latency_steps`. `SensorNoiseModel::new(config, seed).apply(&raw, dt)` applies
+  Gaussian noise, random-walk bias drift, dropout (sample zeroed) and a latency
+  ring buffer (zero-filled until `latency_steps` have elapsed). Uses SplitMix64 +
+  Box–Muller, so results are reproducible for a given seed.
+
+## Minimal URDF importer
+
+`fengine_scene::load_urdf_str(xml) -> Result<SceneWorld, SceneError>`
+(`crates/fengine-scene/src/urdf.rs`) converts a minimal URDF document into a
+physics-ready `SceneWorld`:
+
+- `<link>` becomes a node with a cube mesh and a physics body; root links are
+  `Static`, child links `Dynamic`. Collision shapes `<box size>`,
+  `<sphere radius>` and `<cylinder radius/length>` map to collider half-extents
+  (default `0.05` when no known collision shape is present).
+- `<joint>` supports `fixed`, `revolute` / `continuous` and `prismatic` with
+  `<axis xyz>`, `<origin xyz/rpy>` and `lower` / `upper` limits (`Spherical` is
+  available on `JointKind` but not parsed from URDF).
+- Link poses are solved along the kinematic tree; `SceneError::Urdf` is returned
+  for a missing `<robot>`, no links, duplicate links, unknown link references,
+  self-joints, zero axes, inverted limits, unsupported joint types, or a
+  disconnected / cyclic joint graph.
+- The returned world calls `rebuild_physics()`, so joints are live Rapier3D
+  impulse joints immediately.
+
 ## Reinforcement-learning episodes in Luau
 
 Luau scripts drive the training loop through the usual RL concepts:
@@ -222,6 +278,10 @@ Luau scripts drive the training loop through the usual RL concepts:
 | `finish_episode(done)` | Marks the episode as finished (`done` defaults to `true`; also `engine.finish_episode`). |
 | `engine.set_translation(name, x, y, z)` | Teleports the first node with that name (its rigid body too; dynamic velocities are zeroed). |
 | `engine.set_velocity(name, vx, vy, vz)` | Sets the linear velocity of a dynamic rigid body (throttle / steering). |
+| `engine.apply_force(name, fx, fy, fz)` | Applies a persistent force to a dynamic body (cleared after the physics step). |
+| `engine.apply_torque(name, tx, ty, tz)` | Applies a persistent torque to a dynamic body. |
+| `engine.apply_impulse(name, ix, iy, iz)` | Applies an instantaneous impulse to a dynamic body. |
+| `engine.set_joint_motor(name, target_pos, target_vel, stiffness, damping, max_force)` | Updates the PD motor of the joint on a node (`stiffness`, `damping`, `max_force` must be non-negative). |
 | `engine.log(message)` | Writes to the script log buffer (bounded, truncated per line). |
 | `engine.version` | Engine version string. |
 
@@ -285,22 +345,35 @@ pip install --force-reinstall dist\fengine-*.whl
 import fengine
 import numpy as np
 
-env = fengine.VecEnv("examples/rl-project/project.fproj", num_envs=64)
+env = fengine.VecEnv("examples/rl-project/project.fproj", num_envs=64,
+                     frame_skip=1, max_episode_steps=None, seed=None)
 obs = env.reset()                              # float32 (num_envs, obs_dim)
 obs, rewards, dones = env.step(actions)        # actions: float32 (num_envs, action_dim)
+obs, rewards, terminated, truncated = env.step_gym(actions)  # Gymnasium-style
 ```
 
 - The `.fproj` manifest is read once; its scene and entry script are validated and
   turned into a `Scenario`, then `num_envs` independent worlds are spawned.
-- `step(actions)` releases the GIL and steps the pool in parallel with rayon. Each row
-  goes to Luau `apply_action(actions)`; `rewards` is the reward collected during this
-  step (`add_reward` delta); `dones` comes from `finish_episode(...)`. Finished worlds
-  are reset automatically (`reset_episode()` → `on_reset()`); their returned
-  observation is the first observation of the new episode.
+- Constructor: `VecEnv(project_path, num_envs=1, dt=1/60, frame_skip=1,
+  max_episode_steps=None, seed=None)`. `frame_skip` is how many fixed `dt` steps each
+  `step()` performs; `max_episode_steps` truncates episodes; `seed` seeds env `i` with
+  `seed.wrapping_add(i)`.
+- `reset(seed=None)` returns float32 `(num_envs, obs_dim)` observations and re-seeds
+  each env when `seed` is given.
+- `step(actions, frame_skip=None)` releases the GIL and steps the pool in parallel with
+  rayon. Each row goes to Luau `apply_action(actions)`, then the world is stepped
+  `frame_skip` times via `World::step_n`. `rewards` is the reward collected during this
+  step (`add_reward` delta); `dones = terminated | truncated`. Finished worlds are reset
+  automatically (`reset_episode()` → `on_reset()`); their returned observation is the
+  first observation of the new episode.
+- `step_gym(actions, frame_skip=None)` returns the Gymnasium tuple
+  `(obs, rewards, terminated, truncated)`.
 - Results come back as owned numpy arrays (`float32` / `bool`); the observation buffer
   is reshaped, not copied again.
 - Also available: `env.reset()`, `env.observe()`, `env.num_envs`, `env.obs_dim`,
-  `env.action_dim`, `env.dt`.
+  `env.action_dim`, `env.dt`, `env.frame_skip`, `env.max_episode_steps`.
+- Direct control methods bypass Luau and act on one env (`env_idx`) synchronously,
+  returning `bool` (see [ML / RL ecosystem and reproducibility](#ml--rl-ecosystem-and-reproducibility)).
 - A scene producing 0 observations raises `ValueError` — add
   `RaycastSensorComponent` and/or `StateExtractorComponent` to the observed nodes.
 - Demo: `examples/rl-project` (car + obstacle + lidar/state extractor + RL script) and
@@ -308,6 +381,26 @@ obs, rewards, dones = env.step(actions)        # actions: float32 (num_envs, act
 - Build requirements: Python 3.9+ with development libraries, Rust toolchain,
   `maturin` (`pip install maturin`). The extra crates (pyo3, numpy, rayon and their
   dependencies) are vendored in `libs/` like the rest of the workspace.
+
+## ML / RL ecosystem and reproducibility
+
+- **`fengine-sim::World`:** `seed()` / `set_seed(seed)`, `step_n(dt, steps)` (action
+  repeat), `set_node_physics_params_by_name(name, friction, restitution)`,
+  `apply_force_by_name`, `apply_torque_by_name`, `apply_impulse_by_name`,
+  `set_joint_motor_by_name`, plus sensor readers (`observe`, `lidar_3d_distances`,
+  `depth_camera`, `segmentation_camera`, `imu_reading`, `joint_state`, `contacts`,
+  `is_in_contact`).
+- **Python `VecEnv`:** `frame_skip`, `max_episode_steps`, `seed` constructor arguments;
+  per-reset seeding via `reset(seed=...)`; per-call override via
+  `step(actions, frame_skip=...)`; Gymnasium-style `step_gym(...)`.
+- **Direct Python control (bypassing Luau)**, one env at a time via `env_idx`:
+  `set_node_translation(env_idx, name, x, y, z)`,
+  `set_node_velocity(env_idx, name, vx, vy, vz)`,
+  `apply_force(env_idx, name, fx, fy, fz)`,
+  `apply_impulse(env_idx, name, ix, iy, iz)`,
+  `set_node_physics_params(env_idx, name, friction=None, restitution=None)`.
+  All return a `bool` indicating whether the node/body was found and the values were
+  valid; out-of-range `env_idx` raises `ValueError`.
 
 ## Headless runner: `fengine-headless`
 
@@ -340,7 +433,10 @@ instances end with the same state digest (determinism check).
 - Lifecycle hooks: `on_init()`, `on_update(dt)`, plus RL hooks `on_reset()` and
   `apply_action(actions)`.
 - Engine API: `engine.log`, `engine.version`, `engine.add_reward`,
-  `engine.finish_episode`, `engine.set_translation`, `engine.set_velocity`.
+  `engine.finish_episode`, `engine.set_translation`, `engine.set_velocity`,
+  `engine.apply_force`, `engine.apply_torque`, `engine.apply_impulse`,
+  `engine.set_joint_motor`. All vector/motor arguments are range-checked and
+  invalid calls are silently ignored.
 - Scene mutation is deferred: the script queues `ScriptCommand`s that the simulation
   applies in one batch (no re-entrancy into `SceneWorld` from Lua).
 - Script files are `*.luau` (`.lua` also accepted by the asset browser).
@@ -383,6 +479,36 @@ instances end with the same state digest (determinism check).
   even in `dev`, so headless runs stay usable without `--release`.
 - Physics is decoupled from scripts via `physics_paused` / `scripts_paused`; animations
   keep running even while physics or scripts are paused.
+
+## Joints, forces and contact sensing
+
+- **`JointComponent`** sits on the child node and links it to `parent`: `kind`
+  (`JointKind::Revolute { axis }`, `Prismatic { axis }`, `Spherical`, `Fixed`),
+  `local_anchor_parent`, `local_anchor_child`, optional `limits: Option<[f32; 2]>` and
+  `motor: Option<JointMotor>`. `validate_joint` bounds anchors (±1e6), targets (±1e4)
+  and gains (`0..=1e6`).
+- **`JointMotor`** — PD motor parameters: `target_pos`, `target_vel`, `stiffness`,
+  `damping`, `max_force` (force-based motor model).
+- **Rapier3D integration:** `SceneWorld::rebuild_physics` creates one Rapier generic
+  joint per `JointComponent` in `SceneWorld::impulse_joint_set`
+  (`rapier3d::prelude::ImpulseJointSet`) and stores the handle on the node. The joint
+  set is stepped and synced with the rigid bodies on every physics step.
+- `set_joint_motor_by_name(name, target_pos, target_vel, stiffness, damping, max_force)`
+  updates the live joint motor (revolute → `AngX`, prismatic → `LinX`) and the
+  component; returns `false` for fixed joints, missing nodes or invalid values.
+- **Forces, torques and impulses:** `SceneWorld::{apply_node_force_by_name,
+  apply_node_torque_by_name, apply_node_impulse_by_name}` (persistent force/torque and
+  instantaneous impulse, applied at the centre of mass) and the wrappers
+  `World::{apply_force_by_name, apply_torque_by_name, apply_impulse_by_name}`. These are
+  the Rust equivalents of `engine.apply_force` / `engine.apply_torque` /
+  `engine.apply_impulse` and `engine.set_joint_motor`.
+- **Contact sensing:** `ContactInfo { other: Option<NodeId>, normal: Vec3,
+  total_impulse: f32 }`; `contacts(node_id)` returns the active contacts of the node's
+  rigid body and `is_in_contact(node_id)` is a convenience boolean. Both exist on
+  `SceneWorld` and `World`.
+- `set_node_physics_params_by_name(name, friction, restitution)` updates both the
+  collider and the `PhysicsComponent` (values `0..=1`); available on `SceneWorld` and
+  `World`.
 
 ## Animation (ozz) and morph targets
 

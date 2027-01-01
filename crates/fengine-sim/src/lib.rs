@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use fengine_math::Vec3;
-use fengine_scene::{NodeId, SceneError, SceneSnapshot, SceneWorld};
+use fengine_scene::{ContactInfo, ImuReading, NodeId, SceneError, SceneSnapshot, SceneWorld};
 use fengine_script::{read_script_source, ScriptCommand, ScriptEngine, ScriptError};
 use thiserror::Error;
 
@@ -36,6 +36,7 @@ pub struct World {
     pub scripts_paused: bool,
     tick: u64,
     elapsed: f64,
+    seed: u64,
     initial_scene: SceneSnapshot,
 }
 
@@ -57,8 +58,17 @@ impl World {
             scripts_paused: false,
             tick: 0,
             elapsed: 0.0,
+            seed: 0,
             initial_scene,
         }
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    pub fn set_seed(&mut self, seed: u64) {
+        self.seed = seed;
     }
 
     /// Updates the snapshot restored by [`World::reset_episode`].
@@ -120,9 +130,101 @@ impl World {
         report
     }
 
+    /// Steps the world `steps` times (frame skip / action repeat), returning
+    /// the final step report.
+    pub fn step_n(&mut self, dt: f32, steps: usize) -> StepReport {
+        let mut report = StepReport {
+            tick: self.tick,
+            elapsed: self.elapsed,
+            ..StepReport::default()
+        };
+        for _ in 0..steps {
+            report = self.step(dt);
+            if report.rejected {
+                break;
+            }
+        }
+        report
+    }
+
+    /// Updates collider friction/restitution on the node named `name`.
+    pub fn set_node_physics_params_by_name(
+        &mut self,
+        name: &str,
+        friction: Option<f32>,
+        restitution: Option<f32>,
+    ) -> bool {
+        self.scene
+            .set_node_physics_params_by_name(name, friction, restitution)
+    }
+
+    /// Applies a persistent force to the dynamic body named `name`.
+    pub fn apply_force_by_name(&mut self, name: &str, force: Vec3) -> bool {
+        self.scene.apply_node_force_by_name(name, force)
+    }
+
+    /// Applies a persistent torque to the dynamic body named `name`.
+    pub fn apply_torque_by_name(&mut self, name: &str, torque: Vec3) -> bool {
+        self.scene.apply_node_torque_by_name(name, torque)
+    }
+
+    /// Applies an instantaneous impulse to the dynamic body named `name`.
+    pub fn apply_impulse_by_name(&mut self, name: &str, impulse: Vec3) -> bool {
+        self.scene.apply_node_impulse_by_name(name, impulse)
+    }
+
+    /// Updates the motor target and PD gains of the joint on the node named `name`.
+    pub fn set_joint_motor_by_name(
+        &mut self,
+        name: &str,
+        target_pos: f32,
+        target_vel: f32,
+        stiffness: f32,
+        damping: f32,
+        max_force: f32,
+    ) -> bool {
+        self.scene.set_joint_motor_by_name(
+            name, target_pos, target_vel, stiffness, damping, max_force,
+        )
+    }
+
     /// Flat observation vector for one node (state extractor values + raycast distances).
     pub fn observe(&self, node_id: NodeId) -> Vec<f32> {
         self.scene.observation(node_id)
+    }
+
+    /// 3D lidar ray-grid distances for a node (`max_distance` on miss).
+    pub fn lidar_3d_distances(&self, node_id: NodeId) -> Vec<f32> {
+        self.scene.lidar_3d_distances(node_id)
+    }
+
+    /// Row-major depth buffer from the node's headless depth camera.
+    pub fn depth_camera(&self, node_id: NodeId) -> Vec<f32> {
+        self.scene.depth_camera(node_id)
+    }
+
+    /// Row-major segmentation ids (`0` on miss, node index + 1 on hit).
+    pub fn segmentation_camera(&self, node_id: NodeId) -> Vec<u32> {
+        self.scene.segmentation_camera(node_id)
+    }
+
+    /// IMU reading for a node (local-frame accelerometer and gyroscope).
+    pub fn imu_reading(&self, node_id: NodeId) -> Option<ImuReading> {
+        self.scene.imu_reading(node_id)
+    }
+
+    /// Joint `(position_or_angle, velocity)` for a node with a revolute/prismatic joint.
+    pub fn joint_state(&self, node_id: NodeId) -> Option<(f32, f32)> {
+        self.scene.joint_state(node_id)
+    }
+
+    /// Active contacts for a node (other node, normal, impulse magnitude).
+    pub fn contacts(&self, node_id: NodeId) -> Vec<ContactInfo> {
+        self.scene.contacts(node_id)
+    }
+
+    pub fn is_in_contact(&self, node_id: NodeId) -> bool {
+        self.scene.is_in_contact(node_id)
     }
 
     /// Concatenates [`World::observe`] for every enabled non-root node with sensors.
@@ -183,6 +285,49 @@ impl World {
                         .set_node_linear_velocity_by_name(node, Vec3::from_array(*velocity))
                     {
                         log::debug!("Script command ignored: cannot set velocity of '{node}'");
+                    }
+                }
+                ScriptCommand::ApplyForce { node, force } => {
+                    if !self
+                        .scene
+                        .apply_node_force_by_name(node, Vec3::from_array(*force))
+                    {
+                        log::debug!("Script command ignored: cannot apply force to '{node}'");
+                    }
+                }
+                ScriptCommand::ApplyTorque { node, torque } => {
+                    if !self
+                        .scene
+                        .apply_node_torque_by_name(node, Vec3::from_array(*torque))
+                    {
+                        log::debug!("Script command ignored: cannot apply torque to '{node}'");
+                    }
+                }
+                ScriptCommand::ApplyImpulse { node, impulse } => {
+                    if !self
+                        .scene
+                        .apply_node_impulse_by_name(node, Vec3::from_array(*impulse))
+                    {
+                        log::debug!("Script command ignored: cannot apply impulse to '{node}'");
+                    }
+                }
+                ScriptCommand::SetJointMotor {
+                    node,
+                    target_pos,
+                    target_vel,
+                    stiffness,
+                    damping,
+                    max_force,
+                } => {
+                    if !self.scene.set_joint_motor_by_name(
+                        node,
+                        *target_pos,
+                        *target_vel,
+                        *stiffness,
+                        *damping,
+                        *max_force,
+                    ) {
+                        log::debug!("Script command ignored: cannot set joint motor of '{node}'");
                     }
                 }
             }
@@ -284,5 +429,82 @@ impl Scenario {
 impl Default for Scenario {
     fn default() -> Self {
         Self::empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fengine_scene::{PhysicsBodyType, PhysicsComponent};
+
+    #[test]
+    fn script_force_torque_and_impulse_affect_physics() {
+        let mut scene = SceneWorld::new();
+        let box_node = scene.spawn_node("Box", None);
+        scene.nodes[box_node].physics = Some(PhysicsComponent {
+            body_type: PhysicsBodyType::Dynamic,
+            half_extents: Vec3::splat(0.5),
+            ..Default::default()
+        });
+        let mut world = World::with_scene(scene).unwrap();
+        world
+            .script
+            .load_source(
+                r#"
+                local applied = false
+                function on_update(dt)
+                    if not applied then
+                        applied = true
+                        engine.apply_force("Box", 100.0, 0.0, 0.0)
+                        engine.apply_torque("Box", 0.0, 100.0, 0.0)
+                        engine.apply_impulse("Box", 0.0, 10.0, 0.0)
+                    end
+                end
+                "#,
+                "force_test.luau",
+            )
+            .unwrap();
+
+        world.step(FIXED_DT);
+        let handle = world.scene.nodes[box_node].rigid_body.unwrap();
+        let body = &world.scene.rigid_body_set[handle];
+        let linvel = body.linvel();
+        assert!(linvel.x > 0.5, "force did not accelerate body: {linvel:?}");
+        assert!(linvel.y > 5.0, "impulse did not boost body: {linvel:?}");
+        assert!(
+            body.angvel().y > 1.0,
+            "torque did not spin body: {:?}",
+            body.angvel()
+        );
+    }
+
+    #[test]
+    fn world_contact_wrappers_report_floor_collision() {
+        let mut scene = SceneWorld::new();
+        let floor = scene.spawn_node("Floor", None);
+        scene.nodes[floor].transform.translation = Vec3::new(0.0, -0.5, 0.0);
+        scene.nodes[floor].physics = Some(PhysicsComponent {
+            body_type: PhysicsBodyType::Static,
+            half_extents: Vec3::new(5.0, 0.5, 5.0),
+            ..Default::default()
+        });
+        let falling = scene.spawn_node("Box", None);
+        scene.nodes[falling].transform.translation = Vec3::new(0.0, 1.5, 0.0);
+        scene.nodes[falling].physics = Some(PhysicsComponent {
+            body_type: PhysicsBodyType::Dynamic,
+            half_extents: Vec3::splat(0.5),
+            ..Default::default()
+        });
+        let mut world = World::with_scene(scene).unwrap();
+        assert!(!world.is_in_contact(falling));
+
+        for _ in 0..180 {
+            world.step(FIXED_DT);
+        }
+        assert!(world.is_in_contact(falling));
+        let contacts = world.contacts(falling);
+        assert!(contacts
+            .iter()
+            .any(|c| c.other == Some(floor) && c.total_impulse > 0.0));
     }
 }

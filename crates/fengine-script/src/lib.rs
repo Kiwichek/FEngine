@@ -12,6 +12,11 @@ const MAX_SCRIPT_LOG_LINE_BYTES: usize = 4096;
 const MAX_SCRIPT_LOGS_PER_CALLBACK: usize = 64;
 const MAX_SCRIPT_TRANSLATION: f32 = 1.0e6;
 const MAX_SCRIPT_VELOCITY: f32 = 1.0e4;
+const MAX_SCRIPT_FORCE: f32 = 1.0e6;
+const MAX_SCRIPT_TORQUE: f32 = 1.0e6;
+const MAX_SCRIPT_IMPULSE: f32 = 1.0e4;
+const MAX_SCRIPT_JOINT_TARGET: f32 = 1.0e4;
+const MAX_SCRIPT_MOTOR_GAIN: f32 = 1.0e6;
 
 #[derive(Debug, Error)]
 pub enum ScriptError {
@@ -28,6 +33,17 @@ pub enum ScriptError {
 pub enum ScriptCommand {
     SetTranslation { node: String, translation: [f32; 3] },
     SetLinearVelocity { node: String, velocity: [f32; 3] },
+    ApplyForce { node: String, force: [f32; 3] },
+    ApplyTorque { node: String, torque: [f32; 3] },
+    ApplyImpulse { node: String, impulse: [f32; 3] },
+    SetJointMotor {
+        node: String,
+        target_pos: f32,
+        target_vel: f32,
+        stiffness: f32,
+        damping: f32,
+        max_force: f32,
+    },
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -257,7 +273,7 @@ impl ScriptEngine {
                 }
                 Ok(())
             })?;
-        let velocity_commands = commands;
+        let velocity_commands = commands.clone();
         let set_velocity =
             lua.create_function(move |_, (name, x, y, z): (String, f64, f64, f64)| {
                 let (Some(x), Some(y), Some(z)) = (
@@ -276,10 +292,87 @@ impl ScriptEngine {
                 Ok(())
             })?;
 
+        macro_rules! vector_command {
+            ($rust_name:ident, $lua_name:literal, $variant:ident, $field:ident, $limit:expr) => {
+                let $rust_name = {
+                    let queue = commands.clone();
+                    lua.create_function(move |_, (name, x, y, z): (String, f64, f64, f64)| {
+                        let (Some(x), Some(y), Some(z)) = (
+                            bounded_script_value(x, $limit),
+                            bounded_script_value(y, $limit),
+                            bounded_script_value(z, $limit),
+                        ) else {
+                            return Ok(());
+                        };
+                        if let Ok(mut queue) = queue.lock() {
+                            queue.push(ScriptCommand::$variant {
+                                node: name,
+                                $field: [x, y, z],
+                            });
+                        }
+                        Ok(())
+                    })
+                };
+                engine_table.set($lua_name, $rust_name)?;
+            };
+        }
+        vector_command!(apply_force, "apply_force", ApplyForce, force, MAX_SCRIPT_FORCE);
+        vector_command!(apply_torque, "apply_torque", ApplyTorque, torque, MAX_SCRIPT_TORQUE);
+        vector_command!(
+            apply_impulse,
+            "apply_impulse",
+            ApplyImpulse,
+            impulse,
+            MAX_SCRIPT_IMPULSE
+        );
+
+        let motor_commands = commands;
+        let set_joint_motor = lua.create_function(
+            move |_,
+                  (name, target_pos, target_vel, stiffness, damping, max_force): (
+                String,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+                f64,
+            )| {
+                let (Some(target_pos), Some(target_vel)) = (
+                    bounded_script_value(target_pos, MAX_SCRIPT_JOINT_TARGET),
+                    bounded_script_value(target_vel, MAX_SCRIPT_JOINT_TARGET),
+                ) else {
+                    return Ok(());
+                };
+                let (Some(stiffness), Some(damping), Some(max_force)) = (
+                    bounded_script_value(stiffness, MAX_SCRIPT_MOTOR_GAIN),
+                    bounded_script_value(damping, MAX_SCRIPT_MOTOR_GAIN),
+                    bounded_script_value(max_force, MAX_SCRIPT_MOTOR_GAIN),
+                ) else {
+                    return Ok(());
+                };
+                if stiffness < 0.0 || damping < 0.0 || max_force < 0.0 {
+                    return Ok(());
+                }
+                if let Ok(mut queue) = motor_commands.lock() {
+                    queue.push(ScriptCommand::SetJointMotor {
+                        node: name,
+                        target_pos,
+                        target_vel,
+                        stiffness,
+                        damping,
+                        max_force,
+                    });
+                }
+                Ok(())
+            },
+        )?;
+
         engine_table.set("add_reward", add_reward.clone())?;
         engine_table.set("finish_episode", finish_episode.clone())?;
         engine_table.set("set_translation", set_translation)?;
         engine_table.set("set_velocity", set_velocity)?;
+        engine_table.set("set_joint_motor", set_joint_motor)?;
 
         let globals = lua.globals();
         globals.set("add_reward", add_reward)?;
@@ -625,5 +718,54 @@ mod tests {
         script.reset_episode();
         assert_eq!(script.reward(), 0.0);
         assert!(!script.done());
+    }
+
+    #[test]
+    fn physics_commands_are_queued_and_bounds_checked() {
+        let mut script = ScriptEngine::new().unwrap();
+        script
+            .load_source(
+                r#"
+                function apply_action(actions)
+                    engine.apply_force("Box", 1.0, 2.0, 3.0)
+                    engine.apply_torque("Box", 0.5, 0.0, -0.5)
+                    engine.apply_impulse("Box", 0.0, 5.0, 0.0)
+                    engine.set_joint_motor("Arm", 1.5, 0.0, 25.0, 2.0, 100.0)
+                    engine.apply_force("Bad", 1.0e12, 0.0, 0.0)
+                    engine.apply_torque("Bad", 0.0, 1.0e12, 0.0)
+                    engine.apply_impulse("Bad", 0.0, 1.0e9, 0.0)
+                    engine.set_joint_motor("Bad", 0.0, 0.0, -1.0, 0.0, 1.0)
+                    engine.set_joint_motor("Bad", 0.0, 0.0, 1.0, 1.0, 1.0e9)
+                end
+                "#,
+                "physics_commands.luau",
+            )
+            .unwrap();
+        script.apply_action(&[]);
+        assert_eq!(
+            script.take_commands(),
+            vec![
+                ScriptCommand::ApplyForce {
+                    node: "Box".into(),
+                    force: [1.0, 2.0, 3.0],
+                },
+                ScriptCommand::ApplyTorque {
+                    node: "Box".into(),
+                    torque: [0.5, 0.0, -0.5],
+                },
+                ScriptCommand::ApplyImpulse {
+                    node: "Box".into(),
+                    impulse: [0.0, 5.0, 0.0],
+                },
+                ScriptCommand::SetJointMotor {
+                    node: "Arm".into(),
+                    target_pos: 1.5,
+                    target_vel: 0.0,
+                    stiffness: 25.0,
+                    damping: 2.0,
+                    max_force: 100.0,
+                },
+            ]
+        );
     }
 }
