@@ -281,7 +281,7 @@ impl PyVecEnv {
         let dones: Vec<bool> = terminated
             .iter()
             .zip(&truncated)
-            .map(|(t, tr)| t || tr)
+            .map(|(t, tr)| *t || *tr)
             .collect();
         let observations = obs_to_numpy(py, obs_buf, self.num_envs, self.obs_dim)?;
         let rewards = PyArray1::from_vec(py, reward_buf);
