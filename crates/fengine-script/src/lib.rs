@@ -311,7 +311,7 @@ impl ScriptEngine {
                             });
                         }
                         Ok(())
-                    })
+                    })?
                 };
                 engine_table.set($lua_name, $rust_name)?;
             };
@@ -331,7 +331,6 @@ impl ScriptEngine {
             move |_,
                   (name, target_pos, target_vel, stiffness, damping, max_force): (
                 String,
-                f64,
                 f64,
                 f64,
                 f64,
