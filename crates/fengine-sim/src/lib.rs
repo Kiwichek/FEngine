@@ -45,7 +45,10 @@ impl World {
         Ok(Self::from_parts(SceneWorld::new(), ScriptEngine::new()?))
     }
 
-    pub fn with_scene(scene: SceneWorld) -> Result<Self, ScriptError> {
+    pub fn with_scene(mut scene: SceneWorld) -> Result<Self, ScriptError> {
+        // A programmatically built scene may not have gone through
+        // `rebuild_physics` yet; make sure rigid bodies exist before the first step.
+        scene.rebuild_physics();
         Ok(Self::from_parts(scene, ScriptEngine::new()?))
     }
 
