@@ -1,0 +1,12 @@
+[package]
+name = "fengine-headless"
+version.workspace = true
+edition.workspace = true
+
+# Headless simulation runner: no winit, no Vulkan/Metal, no egui, no audio.
+[dependencies]
+fengine-sim = { path = "../../crates/fengine-sim" }
+fengine-scene = { path = "../../crates/fengine-scene" }
+fengine-math = { path = "../../crates/fengine-math" }
+env_logger = { workspace = true }
+log = { workspace = true }

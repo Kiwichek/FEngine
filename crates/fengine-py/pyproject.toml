@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "fengine"
+version = "0.1.0a2"
+description = "FEngine vectorised reinforcement-learning environment (Rapier3D + Luau)"
+requires-python = ">=3.9"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[tool.maturin]
+module-name = "fengine"
+features = ["extension-module"]

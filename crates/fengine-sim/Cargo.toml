@@ -1,0 +1,14 @@
+[package]
+name = "fengine-sim"
+version.workspace = true
+edition.workspace = true
+
+# Headless simulation core. Keep this dependency list free of windowing
+# (winit), GPU APIs (ash / Metal), UI (egui) and audio crates: anything added
+# here also lands in every headless training worker.
+[dependencies]
+fengine-math = { path = "../fengine-math" }
+fengine-scene = { path = "../fengine-scene" }
+fengine-script = { path = "../fengine-script" }
+log = { workspace = true }
+thiserror = { workspace = true }

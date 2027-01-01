@@ -10,6 +10,9 @@ const MAX_SCRIPT_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SCRIPT_INTERRUPT_CALLS: usize = 100_000;
 const MAX_SCRIPT_LOG_LINE_BYTES: usize = 4096;
 const MAX_SCRIPT_LOGS_PER_CALLBACK: usize = 64;
+const MAX_SCRIPT_TRANSLATION: f32 = 1.0e6;
+const MAX_SCRIPT_VELOCITY: f32 = 1.0e4;
+
 #[derive(Debug, Error)]
 pub enum ScriptError {
     #[error("Luau runtime error: {0}")]
@@ -20,7 +23,27 @@ pub enum ScriptError {
     SourceTooLarge(usize),
 }
 
-/// Shared log buffer so the debug UI can display Luau script output.
+/// Scene mutation queued by Luau (`engine.*`) for the host to apply.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptCommand {
+    SetTranslation { node: String, translation: [f32; 3] },
+    SetLinearVelocity { node: String, velocity: [f32; 3] },
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct RlState {
+    reward: f32,
+    done: bool,
+}
+
+fn bounded_script_value(value: f64, limit: f32) -> Option<f32> {
+    if value.is_finite() && value.abs() <= f64::from(limit) {
+        Some(value as f32)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ScriptLogBuffer {
     pub lines: Arc<Mutex<Vec<String>>>,
@@ -47,13 +70,57 @@ impl ScriptLogBuffer {
     }
 }
 
-/// Luau scripting runtime powered by `mlua`.
+/// Reads a Luau script from a regular, non-symlink file with size limits.
+pub fn read_script_source(path: impl AsRef<Path>) -> Result<String, ScriptError> {
+    let path_ref = path.as_ref();
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(path_ref)
+        .map_err(|e| ScriptError::Io(path_ref.display().to_string(), e))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| ScriptError::Io(path_ref.display().to_string(), e))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(ScriptError::Io(
+            path_ref.display().to_string(),
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "script is not a regular file",
+            ),
+        ));
+    }
+    let mut source = String::new();
+    file.take((MAX_SCRIPT_SOURCE_BYTES + 1) as u64)
+        .read_to_string(&mut source)
+        .map_err(|e| ScriptError::Io(path_ref.display().to_string(), e))?;
+    if source.len() > MAX_SCRIPT_SOURCE_BYTES {
+        return Err(ScriptError::SourceTooLarge(MAX_SCRIPT_SOURCE_BYTES));
+    }
+    Ok(source)
+}
+
+/// Sandboxed Luau scripting runtime (`mlua`).
 pub struct ScriptEngine {
     lua: Lua,
     script_env: Table,
     pub logs: ScriptLogBuffer,
     execution_budget: Arc<AtomicUsize>,
     log_budget: Arc<AtomicUsize>,
+    commands: Arc<Mutex<Vec<ScriptCommand>>>,
+    rl_state: Arc<Mutex<RlState>>,
     update_disabled: bool,
     pub tick_count: u64,
     pub last_error: Option<String>,
@@ -82,7 +149,15 @@ impl ScriptEngine {
         script_env.set_safeenv(false);
         let logs = ScriptLogBuffer::default();
         let log_budget = Arc::new(AtomicUsize::new(MAX_SCRIPT_LOGS_PER_CALLBACK));
-        Self::register_engine_api(&lua, logs.clone(), log_budget.clone())?;
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let rl_state = Arc::new(Mutex::new(RlState::default()));
+        Self::register_engine_api(
+            &lua,
+            logs.clone(),
+            log_budget.clone(),
+            commands.clone(),
+            rl_state.clone(),
+        )?;
         lua.sandbox(true)?;
         lua.set_memory_limit(MAX_SCRIPT_MEMORY_BYTES)?;
 
@@ -107,6 +182,8 @@ impl ScriptEngine {
             logs,
             execution_budget,
             log_budget,
+            commands,
+            rl_state,
             update_disabled: false,
             tick_count: 0,
             last_error: None,
@@ -117,6 +194,8 @@ impl ScriptEngine {
         lua: &Lua,
         logs: ScriptLogBuffer,
         log_budget: Arc<AtomicUsize>,
+        commands: Arc<Mutex<Vec<ScriptCommand>>>,
+        rl_state: Arc<Mutex<RlState>>,
     ) -> LuaResult<()> {
         let engine_table = lua.create_table()?;
 
@@ -140,57 +219,91 @@ impl ScriptEngine {
         engine_table.set("log", log_fn)?;
         engine_table.set("version", "0.1.0")?;
 
-        lua.globals().set("engine", engine_table)?;
+        // RL signals: add_reward(value) accumulates reward, finish_episode(done)
+        // marks the episode as over. Exposed on `engine` and as global helpers.
+        let reward_state = rl_state.clone();
+        let add_reward = lua.create_function(move |_, value: f64| {
+            if value.is_finite() {
+                if let Ok(mut state) = reward_state.lock() {
+                    state.reward += value as f32;
+                }
+            }
+            Ok(())
+        })?;
+        let done_state = rl_state;
+        let finish_episode = lua.create_function(move |_, done: Option<bool>| {
+            if let Ok(mut state) = done_state.lock() {
+                state.done = done.unwrap_or(true);
+            }
+            Ok(())
+        })?;
+
+        // Scene mutations requested by the script; the host applies them.
+        let translation_commands = commands.clone();
+        let set_translation =
+            lua.create_function(move |_, (name, x, y, z): (String, f64, f64, f64)| {
+                let (Some(x), Some(y), Some(z)) = (
+                    bounded_script_value(x, MAX_SCRIPT_TRANSLATION),
+                    bounded_script_value(y, MAX_SCRIPT_TRANSLATION),
+                    bounded_script_value(z, MAX_SCRIPT_TRANSLATION),
+                ) else {
+                    return Ok(());
+                };
+                if let Ok(mut queue) = translation_commands.lock() {
+                    queue.push(ScriptCommand::SetTranslation {
+                        node: name,
+                        translation: [x, y, z],
+                    });
+                }
+                Ok(())
+            })?;
+        let velocity_commands = commands;
+        let set_velocity =
+            lua.create_function(move |_, (name, x, y, z): (String, f64, f64, f64)| {
+                let (Some(x), Some(y), Some(z)) = (
+                    bounded_script_value(x, MAX_SCRIPT_VELOCITY),
+                    bounded_script_value(y, MAX_SCRIPT_VELOCITY),
+                    bounded_script_value(z, MAX_SCRIPT_VELOCITY),
+                ) else {
+                    return Ok(());
+                };
+                if let Ok(mut queue) = velocity_commands.lock() {
+                    queue.push(ScriptCommand::SetLinearVelocity {
+                        node: name,
+                        velocity: [x, y, z],
+                    });
+                }
+                Ok(())
+            })?;
+
+        engine_table.set("add_reward", add_reward.clone())?;
+        engine_table.set("finish_episode", finish_episode.clone())?;
+        engine_table.set("set_translation", set_translation)?;
+        engine_table.set("set_velocity", set_velocity)?;
+
+        let globals = lua.globals();
+        globals.set("add_reward", add_reward)?;
+        globals.set("finish_episode", finish_episode)?;
+        globals.set("engine", engine_table)?;
 
         Ok(())
     }
 
-    /// Loads and executes a Luau file, then invokes global `on_init()` if defined.
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<(), ScriptError> {
         let path_ref = path.as_ref();
-        use std::io::Read;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let file = options
-            .open(path_ref)
-            .map_err(|e| ScriptError::Io(path_ref.display().to_string(), e))?;
-        let metadata = file
-            .metadata()
-            .map_err(|e| ScriptError::Io(path_ref.display().to_string(), e))?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(ScriptError::Io(
-                path_ref.display().to_string(),
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "script is not a regular file",
-                ),
-            ));
-        }
-        let mut source = String::new();
-        file.take((MAX_SCRIPT_SOURCE_BYTES + 1) as u64)
-            .read_to_string(&mut source)
-            .map_err(|e| ScriptError::Io(path_ref.display().to_string(), e))?;
-        if source.len() > MAX_SCRIPT_SOURCE_BYTES {
-            return Err(ScriptError::SourceTooLarge(MAX_SCRIPT_SOURCE_BYTES));
-        }
+        let source = read_script_source(path_ref)?;
         self.load_source(&source, path_ref.to_string_lossy().as_ref())
     }
 
-    /// Evaluates Luau source code and calls `on_init()` if present.
     pub fn load_source(&mut self, source: &str, chunk_name: &str) -> Result<(), ScriptError> {
         self.last_error = None;
         self.update_disabled = false;
+        if let Ok(mut state) = self.rl_state.lock() {
+            *state = RlState::default();
+        }
+        if let Ok(mut queue) = self.commands.lock() {
+            queue.clear();
+        }
         if source.len() > MAX_SCRIPT_SOURCE_BYTES {
             return Err(ScriptError::SourceTooLarge(MAX_SCRIPT_SOURCE_BYTES));
         }
@@ -222,7 +335,6 @@ impl ScriptEngine {
         Ok(())
     }
 
-    /// Calls global `on_update(dt)` in Luau if defined.
     pub fn update(&mut self, dt: f32) {
         if self.update_disabled {
             return;
@@ -230,17 +342,75 @@ impl ScriptEngine {
         self.tick_count = self.tick_count.saturating_add(1);
         if let Ok(on_update) = self.script_env.get::<Function>("on_update") {
             if let Err(err) = self.run_bounded(on_update, dt) {
-                let msg = err.to_string();
-                if msg.contains("script execution budget exceeded")
-                    || msg.to_ascii_lowercase().contains("memory")
-                {
-                    self.update_disabled = true;
-                }
-                if self.last_error.as_deref() != Some(&msg) {
-                    log::error!("[Luau on_update] {msg}");
-                    self.last_error = Some(msg);
-                }
+                self.handle_callback_error("on_update", err);
             }
+        }
+    }
+
+    pub fn apply_action(&mut self, actions: &[f32]) {
+        let Ok(apply_action) = self.script_env.get::<Function>("apply_action") else {
+            return;
+        };
+        let table = match self.lua.create_table() {
+            Ok(table) => table,
+            Err(err) => {
+                self.handle_callback_error("apply_action", err);
+                return;
+            }
+        };
+        for (index, value) in actions.iter().enumerate() {
+            if let Err(err) = table.set(index + 1, *value) {
+                self.handle_callback_error("apply_action", err);
+                return;
+            }
+        }
+        if let Err(err) = self.run_bounded(apply_action, table) {
+            self.handle_callback_error("apply_action", err);
+        }
+    }
+
+    pub fn reset_episode(&mut self) {
+        if let Ok(mut state) = self.rl_state.lock() {
+            *state = RlState::default();
+        }
+        if let Ok(on_reset) = self.script_env.get::<Function>("on_reset") {
+            if let Err(err) = self.run_bounded(on_reset, ()) {
+                self.handle_callback_error("on_reset", err);
+            }
+        }
+    }
+
+    pub fn reward(&self) -> f32 {
+        self.rl_state
+            .lock()
+            .map(|state| state.reward)
+            .unwrap_or(0.0)
+    }
+
+    pub fn done(&self) -> bool {
+        self.rl_state
+            .lock()
+            .map(|state| state.done)
+            .unwrap_or(false)
+    }
+
+    pub fn take_commands(&mut self) -> Vec<ScriptCommand> {
+        match self.commands.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+    }
+
+    fn handle_callback_error(&mut self, label: &str, err: mlua::Error) {
+        let msg = err.to_string();
+        if msg.contains("script execution budget exceeded")
+            || msg.to_ascii_lowercase().contains("memory")
+        {
+            self.update_disabled = true;
+        }
+        if self.last_error.as_deref() != Some(&msg) {
+            log::error!("[Luau {label}] {msg}");
+            self.last_error = Some(msg);
         }
     }
 
@@ -348,5 +518,112 @@ mod tests {
             err,
             ScriptError::SourceTooLarge(MAX_SCRIPT_SOURCE_BYTES)
         ));
+    }
+
+    #[test]
+    fn rl_callbacks_apply_actions_and_track_reward_and_done() {
+        let mut script = ScriptEngine::new().unwrap();
+        script
+            .load_source(
+                r#"
+                last_power = 0
+                function on_reset()
+                    last_power = 0
+                end
+                function apply_action(actions)
+                    last_power = actions[1] or 0
+                    add_reward(actions[2] or 0)
+                    if actions[3] == 1 then
+                        finish_episode(true)
+                    end
+                end
+                "#,
+                "rl.luau",
+            )
+            .unwrap();
+
+        script.apply_action(&[0.25, 1.5, 0.0]);
+        assert!((script.reward() - 1.5).abs() < 1e-6);
+        assert!(!script.done());
+        assert_eq!(script.script_env.get::<f32>("last_power").unwrap(), 0.25);
+
+        script.apply_action(&[0.75, 0.5, 1.0]);
+        assert!((script.reward() - 2.0).abs() < 1e-6);
+        assert!(script.done());
+        assert_eq!(script.script_env.get::<f32>("last_power").unwrap(), 0.75);
+
+        script.reset_episode();
+        assert_eq!(script.reward(), 0.0);
+        assert!(!script.done());
+        assert_eq!(script.script_env.get::<f32>("last_power").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn rl_helpers_are_available_on_engine_table_and_as_globals() {
+        let mut script = ScriptEngine::new().unwrap();
+        script
+            .load_source(
+                r#"
+                function on_update(dt)
+                    engine.add_reward(0.5)
+                    engine.finish_episode(false)
+                end
+                function apply_action(actions)
+                    add_reward(actions[1])
+                end
+                "#,
+                "rl_helpers.luau",
+            )
+            .unwrap();
+        script.update(0.016);
+        assert!((script.reward() - 0.5).abs() < 1e-6);
+        assert!(!script.done());
+        script.apply_action(&[0.25]);
+        assert!((script.reward() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rl_scene_commands_are_queued_and_bounds_checked() {
+        let mut script = ScriptEngine::new().unwrap();
+        script
+            .load_source(
+                r#"
+                function apply_action(actions)
+                    engine.set_translation("Car", actions[1], 1.0, -2.0)
+                    engine.set_velocity("Car", 0.0, 0.0, actions[2])
+                    engine.set_translation("TooFar", 1.0e300, 0.0, 0.0)
+                    engine.set_velocity("TooFast", 1.0e9, 0.0, 0.0)
+                end
+                "#,
+                "commands.luau",
+            )
+            .unwrap();
+        script.apply_action(&[3.0, 4.0]);
+        assert_eq!(
+            script.take_commands(),
+            vec![
+                ScriptCommand::SetTranslation {
+                    node: "Car".into(),
+                    translation: [3.0, 1.0, -2.0],
+                },
+                ScriptCommand::SetLinearVelocity {
+                    node: "Car".into(),
+                    velocity: [0.0, 0.0, 4.0],
+                },
+            ]
+        );
+        assert!(script.take_commands().is_empty());
+    }
+
+    #[test]
+    fn rl_lifecycle_callbacks_are_optional() {
+        let mut script = ScriptEngine::new().unwrap();
+        script
+            .load_source("function on_update(dt) end", "no_rl.luau")
+            .unwrap();
+        script.apply_action(&[1.0, 2.0]);
+        script.reset_episode();
+        assert_eq!(script.reward(), 0.0);
+        assert!(!script.done());
     }
 }

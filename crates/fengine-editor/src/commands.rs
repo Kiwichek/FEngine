@@ -1,7 +1,7 @@
 use fengine_math::Transform;
 use fengine_scene::{
-    LightComponent, MeshRendererComponent, Node, NodeId, PhysicsComponent, SceneWorld,
-    ScriptComponent,
+    LightComponent, MeshRendererComponent, Node, NodeId, PhysicsComponent, RaycastSensorComponent,
+    SceneWorld, ScriptComponent, SkeletonComponent, StateExtractorComponent,
 };
 
 /// Reversible editor action stored in the Command Stack.
@@ -43,6 +43,21 @@ pub enum EditorCommand {
         old: Option<ScriptComponent>,
         new: Option<ScriptComponent>,
     },
+    SetRaycastSensor {
+        node: NodeId,
+        old: Option<RaycastSensorComponent>,
+        new: Option<RaycastSensorComponent>,
+    },
+    SetStateExtractor {
+        node: NodeId,
+        old: Option<StateExtractorComponent>,
+        new: Option<StateExtractorComponent>,
+    },
+    SetSkeleton {
+        node: NodeId,
+        old: Option<SkeletonComponent>,
+        new: Option<SkeletonComponent>,
+    },
     CreateNode {
         created: Option<NodeId>,
         parent: NodeId,
@@ -64,6 +79,9 @@ impl EditorCommand {
             Self::SetLight { .. } => "Edit Light".to_string(),
             Self::SetPhysics { .. } => "Edit Physics".to_string(),
             Self::SetScript { .. } => "Edit Script".to_string(),
+            Self::SetRaycastSensor { .. } => "Edit Raycast Sensor".to_string(),
+            Self::SetStateExtractor { .. } => "Edit State Extractor".to_string(),
+            Self::SetSkeleton { .. } => "Edit Skeleton".to_string(),
             Self::CreateNode { template, .. } => format!("Create '{}'", template.name),
             Self::DeleteNode { backup, .. } => {
                 let name = backup.as_ref().map(|n| n.name.as_str()).unwrap_or("Node");
@@ -115,6 +133,25 @@ impl EditorCommand {
                     n.script = new.clone();
                 }
             }
+            Self::SetRaycastSensor { node, new, .. } => {
+                if let Some(n) = world.nodes.get_mut(*node) {
+                    n.raycast_sensor = new.clone();
+                }
+            }
+            Self::SetStateExtractor { node, new, .. } => {
+                if let Some(n) = world.nodes.get_mut(*node) {
+                    n.state_extractor = new.clone();
+                }
+            }
+            Self::SetSkeleton { node, new, .. } => {
+                if let Some(n) = world.nodes.get_mut(*node) {
+                    n.skeleton = new.clone();
+                }
+                // Reloading rebuilds `animation_runtimes` from the serialized
+                // components so added, edited or removed skeletons take effect
+                // immediately in the editor.
+                world.load_skeletons();
+            }
             Self::CreateNode {
                 created,
                 parent,
@@ -129,6 +166,9 @@ impl EditorCommand {
                     p.children.push(id);
                 }
                 world.rebuild_physics();
+                if template.skeleton.is_some() {
+                    world.load_skeletons();
+                }
                 *created = Some(id);
                 *selected = Some(id);
             }
@@ -187,6 +227,22 @@ impl EditorCommand {
                     n.script = old.clone();
                 }
             }
+            Self::SetRaycastSensor { node, old, .. } => {
+                if let Some(n) = world.nodes.get_mut(*node) {
+                    n.raycast_sensor = old.clone();
+                }
+            }
+            Self::SetStateExtractor { node, old, .. } => {
+                if let Some(n) = world.nodes.get_mut(*node) {
+                    n.state_extractor = old.clone();
+                }
+            }
+            Self::SetSkeleton { node, old, .. } => {
+                if let Some(n) = world.nodes.get_mut(*node) {
+                    n.skeleton = old.clone();
+                }
+                world.load_skeletons();
+            }
             Self::CreateNode { created, .. } => {
                 if let Some(id) = created.take() {
                     world.delete_node(id);
@@ -198,11 +254,15 @@ impl EditorCommand {
             Self::DeleteNode { target, backup } => {
                 if let Some(node_data) = backup.take() {
                     let parent = node_data.parent.unwrap_or(world.root);
+                    let has_skeleton = node_data.skeleton.is_some();
                     let id = world.nodes.insert(node_data);
                     if let Some(p) = world.nodes.get_mut(parent) {
                         p.children.push(id);
                     }
                     world.rebuild_physics();
+                    if has_skeleton {
+                        world.load_skeletons();
+                    }
                     *target = id;
                     *selected = Some(id);
                 }

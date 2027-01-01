@@ -7,15 +7,18 @@ members = [
     "crates/fengine-scene",
     "crates/fengine-audio",
     "crates/fengine-script",
+    "crates/fengine-sim",
+    "crates/fengine-py",
     "crates/fengine-ui",
     "crates/fengine-core",
     "crates/fengine-editor",
     "crates/fengine-player",
     "examples/sandbox",
+    "examples/headless",
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2021"
 authors = ["FEngine Team"]
 license = "LicenseRef-FEngine-Proprietary"
@@ -56,6 +59,11 @@ gltf = "1.4"
 
 # Scripting (Luau)
 mlua = { version = "0.10", features = ["luau", "serialize", "send"] }
+
+# Python bridge (crates/fengine-py, built with maturin)
+pyo3 = "0.30"
+numpy = "0.30"
+rayon = "1.12"
 
 # UI & Editor
 egui = "0.34"

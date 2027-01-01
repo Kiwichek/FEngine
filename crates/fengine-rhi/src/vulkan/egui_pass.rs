@@ -288,7 +288,8 @@ impl EguiVulkanPass {
         for tex_id in frees {
             if let Some(tex) = self.textures.remove(tex_id) {
                 unsafe {
-                    let _ = device.free_descriptor_sets(self.descriptor_pool, &[tex.descriptor_set]);
+                    let _ =
+                        device.free_descriptor_sets(self.descriptor_pool, &[tex.descriptor_set]);
                     if tex.image != vk::Image::null() {
                         device.destroy_image_view(tex.view, None);
                         device.destroy_image(tex.image, None);
@@ -299,14 +300,7 @@ impl EguiVulkanPass {
         }
 
         for upd in updates {
-            self.apply_texture_update(
-                instance,
-                physical_device,
-                device,
-                command_pool,
-                queue,
-                upd,
-            )?;
+            self.apply_texture_update(instance, physical_device, device, command_pool, queue, upd)?;
         }
         Ok(())
     }
@@ -546,7 +540,9 @@ impl EguiVulkanPass {
             device.unmap_memory(staging.memory);
         }
 
-        if let Err(err) = upload_image_data(device, command_pool, queue, staging.buffer, image, w, h) {
+        if let Err(err) =
+            upload_image_data(device, command_pool, queue, staging.buffer, image, w, h)
+        {
             unsafe {
                 device.destroy_buffer(staging.buffer, None);
                 device.free_memory(staging.memory, None);
@@ -776,7 +772,11 @@ impl EguiVulkanPass {
     }
 
     /// Checks UI draw data and buffer count conversions without recording GPU commands.
-    pub fn validate_draw_data(&self, frame_idx: usize, ui: &UiFrameDrawData) -> Result<(), RhiError> {
+    pub fn validate_draw_data(
+        &self,
+        frame_idx: usize,
+        ui: &UiFrameDrawData,
+    ) -> Result<(), RhiError> {
         if frame_idx >= self.vertex_buffers.len() || frame_idx >= self.index_buffers.len() {
             return Err(RhiError::InvalidInput(format!(
                 "UI frame index {frame_idx} is outside the configured frames in flight"
@@ -786,7 +786,11 @@ impl EguiVulkanPass {
             return Ok(());
         }
 
-        if ui.screen_size_points.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        if ui
+            .screen_size_points
+            .iter()
+            .any(|v| !v.is_finite() || *v <= 0.0)
+        {
             return Err(RhiError::InvalidInput(
                 "UI screen size must be finite and positive".to_string(),
             ));
@@ -795,20 +799,26 @@ impl EguiVulkanPass {
         let mut total_indices = 0usize;
         for mesh in &ui.meshes {
             if mesh.clip_rect.iter().any(|v| !v.is_finite()) {
-                return Err(RhiError::InvalidInput("UI clip rectangle is not finite".into()));
+                return Err(RhiError::InvalidInput(
+                    "UI clip rectangle is not finite".into(),
+                ));
             }
-            if mesh.indices.iter().any(|&i| i as usize >= mesh.vertices.len()) {
+            if mesh
+                .indices
+                .iter()
+                .any(|&i| i as usize >= mesh.vertices.len())
+            {
                 return Err(RhiError::InvalidInput(format!(
                     "UI mesh for texture {} contains an out-of-range index",
                     mesh.texture_id
                 )));
             }
-            total_vertices = total_vertices.checked_add(mesh.vertices.len()).ok_or_else(|| {
-                RhiError::InvalidInput("UI vertex count overflow".to_string())
-            })?;
-            total_indices = total_indices.checked_add(mesh.indices.len()).ok_or_else(|| {
-                RhiError::InvalidInput("UI index count overflow".to_string())
-            })?;
+            total_vertices = total_vertices
+                .checked_add(mesh.vertices.len())
+                .ok_or_else(|| RhiError::InvalidInput("UI vertex count overflow".to_string()))?;
+            total_indices = total_indices
+                .checked_add(mesh.indices.len())
+                .ok_or_else(|| RhiError::InvalidInput("UI index count overflow".to_string()))?;
         }
         if total_vertices > i32::MAX as usize || total_indices > u32::MAX as usize {
             return Err(RhiError::InvalidInput(
@@ -961,8 +971,8 @@ fn upload_image_data(
     let cmd = unsafe { device.allocate_command_buffers(&alloc_info) }
         .map_err(|e| RhiError::Init(format!("allocate_command_buffers upload: {e}")))?[0];
 
-    let begin_info = vk::CommandBufferBeginInfo::default()
-        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    let begin_info =
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
     unsafe {
         device
             .begin_command_buffer(cmd, &begin_info)

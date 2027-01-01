@@ -9,6 +9,7 @@ fengine-rhi = { path = "../fengine-rhi" }
 fengine-scene = { path = "../fengine-scene" }
 fengine-audio = { path = "../fengine-audio" }
 fengine-script = { path = "../fengine-script" }
+fengine-sim = { path = "../fengine-sim" }
 fengine-ui = { path = "../fengine-ui" }
 winit = { workspace = true }
 egui = { workspace = true }

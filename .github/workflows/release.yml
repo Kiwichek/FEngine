@@ -50,6 +50,18 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p fengine-editor --bin fengine-editor --release --locked --offline
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Python bridge wheel (fengine-py)
+        shell: pwsh
+        run: |
+          pip install maturin
+          Push-Location crates/fengine-py
+          maturin build --release --out dist
+          Pop-Location
+
       - name: Package editor and license files
         shell: pwsh
         env:
@@ -97,8 +109,11 @@ jobs:
 
             Download the ZIP, extract all files, and run `FEngineEditor.exe`. The package includes the project README, proprietary license, third-party license inventory, and build metadata.
 
+            Release assets also include the `fengine` Python wheel (PyO3 + numpy vectorised RL environment, built with maturin) — see the README "Python bridge" section for usage.
+
             Android and iOS binaries are not included in this release. Redistribution of FEngine source or binaries requires prior written permission; see `LICENSE`.
           files: |
             ${{ runner.temp }}/FEngineEditor-${{ inputs.tag || github.ref_name }}-windows-x64.exe
             ${{ runner.temp }}/FEngineEditor-${{ inputs.tag || github.ref_name }}-windows-x64.zip
             ${{ runner.temp }}/SHA256SUMS-${{ inputs.tag || github.ref_name }}.txt
+            crates/fengine-py/dist/*.whl

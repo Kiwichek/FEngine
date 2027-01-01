@@ -1,4 +1,7 @@
 pub mod mesh;
+pub mod morph;
+pub mod ozz_bake;
+pub mod sensors;
 pub mod skeleton;
 
 use std::collections::HashMap;
@@ -11,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use slotmap::{new_key_type, SlotMap};
 use thiserror::Error;
 
+pub use sensors::{
+    validate_raycast_sensor, RaycastSensorComponent, RaycastSensorRay, StateExtractorComponent,
+};
 pub use skeleton::{OzzAnimationPlayer, OzzJoint, SkeletonComponent};
 
 new_key_type! {
@@ -60,6 +66,10 @@ impl Default for MaterialData {
 pub struct MeshRendererComponent {
     pub mesh: MeshKind,
     pub material: MaterialData,
+    /// Morph target weights (up to four targets). Empty uses the glTF mesh
+    /// default weights stored in `MeshData::default_morph_weights`.
+    #[serde(default)]
+    pub morph_weights: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -133,6 +143,12 @@ pub struct Node {
     pub script: Option<ScriptComponent>,
     #[serde(default)]
     pub skeleton: Option<SkeletonComponent>,
+    /// AI sensor: a fan of Rapier3D rays ("whiskers" / 2D lidar).
+    #[serde(default)]
+    pub raycast_sensor: Option<RaycastSensorComponent>,
+    /// AI sensor: selects state values packed into the observation vector.
+    #[serde(default)]
+    pub state_extractor: Option<StateExtractorComponent>,
     #[serde(skip)]
     pub rigid_body: Option<RigidBodyHandle>,
 }
@@ -150,6 +166,8 @@ impl Node {
             physics: None,
             script: None,
             skeleton: None,
+            raycast_sensor: None,
+            state_extractor: None,
             rigid_body: None,
         }
     }
@@ -545,6 +563,7 @@ impl SceneWorld {
             return;
         }
         let node_ids: Vec<NodeId> = self.animation_runtimes.keys().copied().collect();
+        let mut morph_updates: Vec<(String, Vec<f32>)> = Vec::new();
         for node_id in node_ids {
             let Some(node) = self.nodes.get(node_id) else {
                 self.animation_runtimes.remove(&node_id);
@@ -577,6 +596,26 @@ impl SceneWorld {
                         node.name
                     );
                 }
+                morph_updates.extend(player.sample_morph_channels());
+            }
+        }
+        // Morph weight clips target mesh nodes by name, so apply them after
+        // all skeleton runtimes have been sampled.
+        for (node_name, weights) in morph_updates {
+            let targets: Vec<NodeId> = self
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.name == node_name && node.mesh_renderer.is_some())
+                .map(|(id, _)| id)
+                .collect();
+            for target in targets {
+                if let Some(renderer) = self
+                    .nodes
+                    .get_mut(target)
+                    .and_then(|node| node.mesh_renderer.as_mut())
+                {
+                    renderer.morph_weights = weights.clone();
+                }
             }
         }
     }
@@ -606,6 +645,77 @@ impl SceneWorld {
         self.animation_runtimes
             .get(&node_id)
             .map(OzzAnimationPlayer::model_matrices)
+    }
+
+    /// Returns the nearest skeleton node at or above `node_id` (self first,
+    /// then parents up to the hierarchy depth limit).
+    pub fn find_skeleton_ancestor(&self, node_id: NodeId) -> Option<NodeId> {
+        let mut current = Some(node_id);
+        let mut depth = 0;
+        while let Some(id) = current {
+            if depth > 64 {
+                break;
+            }
+            let node = self.nodes.get(id)?;
+            if node.skeleton.is_some() {
+                return Some(id);
+            }
+            current = node.parent;
+            depth += 1;
+        }
+        None
+    }
+
+    /// Builds the GPU skinning palette for `skin` using the live ozz pose of
+    /// the skeleton affecting `node_id`.
+    ///
+    /// The palette is returned in glTF skin-joint order so a vertex's
+    /// `JOINTS_0` index addresses it directly. Each entry is
+    /// `mesh_from_skeleton * ozz_model_matrix * inverse_bind_matrix`, where
+    /// `mesh_from_skeleton` maps skeleton-node space into the (possibly
+    /// different) mesh node's local space. Joints whose name is missing from
+    /// the ozz skeleton fall back to identity (no deformation).
+    pub fn skin_palette(&self, node_id: NodeId, skin: &mesh::MeshSkin) -> Option<Vec<Mat4>> {
+        let skeleton_node = self.find_skeleton_ancestor(node_id)?;
+        let player = self.animation_runtimes.get(&skeleton_node)?;
+        let pose = player.model_matrices();
+        if pose.is_empty() || skin.joint_names.is_empty() {
+            return None;
+        }
+        let mesh_world = self.world_matrix(node_id);
+        let skeleton_world = self.world_matrix(skeleton_node);
+        let mesh_from_skeleton = match mesh_world.determinant() {
+            det if det.is_finite() && det.abs() > 1e-12 => {
+                let inverse = mesh_world.inverse();
+                if inverse.is_finite() {
+                    inverse * skeleton_world
+                } else {
+                    skeleton_world
+                }
+            }
+            _ => skeleton_world,
+        };
+        let ozz_joint_by_name: HashMap<&str, usize> = player
+            .joints()
+            .iter()
+            .map(|joint| (joint.name.as_str(), joint.index))
+            .collect();
+        let mut palette = Vec::with_capacity(skin.joint_names.len());
+        for (slot, name) in skin.joint_names.iter().enumerate() {
+            let inverse_bind = skin
+                .inverse_bind_matrices
+                .get(slot)
+                .map(|matrix| Mat4::from_cols_array_2d(matrix))
+                .unwrap_or(Mat4::IDENTITY);
+            let matrix = ozz_joint_by_name
+                .get(name.as_str())
+                .and_then(|&index| pose.get(index))
+                .map(|model| mesh_from_skeleton * *model * inverse_bind)
+                .filter(|matrix| matrix.is_finite())
+                .unwrap_or(Mat4::IDENTITY);
+            palette.push(matrix);
+        }
+        Some(palette)
     }
 
     pub fn skeleton_debug_lines(&self, node_id: NodeId) -> Vec<([f32; 3], [f32; 3])> {
@@ -643,6 +753,71 @@ impl SceneWorld {
             &(),
             &(),
         );
+    }
+
+    /// Returns the first node with the given name (in scene iteration order).
+    pub fn find_node_by_name(&self, name: &str) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .find(|(_, node)| node.name == name)
+            .map(|(id, _)| id)
+    }
+
+    /// Teleports the first node named `name` to `translation` and stops its
+    /// rigid body (dynamic bodies get zero linear and angular velocity).
+    /// Returns `false` when no such node exists or the value is unsafe.
+    ///
+    /// Used by the Luau `engine.set_translation(name, x, y, z)` command and
+    /// handy for scripted episode resets / obstacle randomization.
+    pub fn set_node_translation_by_name(&mut self, name: &str, translation: Vec3) -> bool {
+        if !translation.is_finite() || translation.abs().max_element() > 1.0e6 {
+            return false;
+        }
+        let Some(id) = self.find_node_by_name(name) else {
+            return false;
+        };
+        self.nodes[id].transform.translation = translation;
+        if let Some(handle) = self.nodes[id].rigid_body {
+            if let Some(body) = self.rigid_body_set.get_mut(handle) {
+                body.set_translation(vector![translation.x, translation.y, translation.z], true);
+                if body.is_dynamic() {
+                    body.set_linvel(vector![0.0, 0.0, 0.0], true);
+                    body.set_angvel(vector![0.0, 0.0, 0.0], true);
+                }
+            }
+        }
+        true
+    }
+
+    /// Sets the linear velocity of the first node named `name` when it has a
+    /// dynamic rigid body. Returns `false` when the node is missing, has no
+    /// dynamic body, or the value is unsafe.
+    ///
+    /// Used by the Luau `engine.set_velocity(name, vx, vy, vz)` command.
+    pub fn set_node_linear_velocity_by_name(&mut self, name: &str, velocity: Vec3) -> bool {
+        if !velocity.is_finite() || velocity.abs().max_element() > 1.0e4 {
+            return false;
+        }
+        let Some(id) = self.find_node_by_name(name) else {
+            return false;
+        };
+        let Some(handle) = self.nodes[id].rigid_body else {
+            return false;
+        };
+        let Some(body) = self.rigid_body_set.get_mut(handle) else {
+            return false;
+        };
+        if !body.is_dynamic() {
+            return false;
+        }
+        body.set_linvel(vector![velocity.x, velocity.y, velocity.z], true);
+        true
+    }
+
+    /// Rebuilds the Rapier scene-query acceleration structure after direct
+    /// scene mutations (for example scripted `set_node_translation_by_name` calls).
+    pub fn refresh_queries(&mut self) {
+        self.query_pipeline.update(&self.collider_set);
     }
 
     /// Simulates a cloned Rapier3D physics world forward to predict where `node_id` will travel/land.
@@ -786,7 +961,18 @@ impl SceneWorld {
             }
         }
 
+        // glTF documents store nodes as a flat list; rebuild the parent/child
+        // relations before spawning so imported skeletons and meshes keep
+        // their hierarchy.
+        let mut parent_of: HashMap<usize, usize> = HashMap::new();
+        for g_node in parsed.nodes() {
+            for child in g_node.children() {
+                parent_of.insert(child.index(), g_node.index());
+            }
+        }
+
         let mut spawned = Vec::new();
+        let mut id_by_index: HashMap<usize, NodeId> = HashMap::new();
         for g_node in parsed.nodes() {
             let name = g_node.name().unwrap_or("GltfNode").to_string();
             let id = self.spawn_node(name, Some(self.root));
@@ -805,6 +991,19 @@ impl SceneWorld {
                             (pbr.metallic_factor(), pbr.roughness_factor())
                         })
                         .unwrap_or((0.1, 0.5));
+                    let morph_target_count = mesh
+                        .primitives()
+                        .map(|p| p.morph_targets().len())
+                        .max()
+                        .unwrap_or(0);
+                    let mut morph_weights = vec![0.0f32; morph_target_count];
+                    if let Some(weights) = mesh.weights() {
+                        for (i, weight) in weights.iter().take(morph_target_count).enumerate() {
+                            if weight.is_finite() {
+                                morph_weights[i] = *weight;
+                            }
+                        }
+                    }
                     node.mesh_renderer = Some(MeshRendererComponent {
                         mesh: MeshKind::Gltf {
                             path: path_str.clone(),
@@ -815,10 +1014,41 @@ impl SceneWorld {
                             metallic,
                             roughness,
                         },
+                        morph_weights,
                     });
                 }
             }
+            id_by_index.insert(g_node.index(), id);
             spawned.push(id);
+        }
+        for g_node in parsed.nodes() {
+            let Some(&parent_index) = parent_of.get(&g_node.index()) else {
+                continue;
+            };
+            let (Some(&id), Some(&parent_id)) = (
+                id_by_index.get(&g_node.index()),
+                id_by_index.get(&parent_index),
+            ) else {
+                continue;
+            };
+            if id == parent_id {
+                continue;
+            }
+            let previous_parent = self.nodes.get(id).and_then(|n| n.parent);
+            if previous_parent == Some(parent_id) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get_mut(id) {
+                node.parent = Some(parent_id);
+            }
+            if let Some(parent) = self.nodes.get_mut(parent_id) {
+                parent.children.push(id);
+            }
+            if let Some(previous) = previous_parent {
+                if let Some(previous_node) = self.nodes.get_mut(previous) {
+                    previous_node.children.retain(|&child| child != id);
+                }
+            }
         }
         Ok(spawned)
     }
@@ -944,6 +1174,7 @@ fn validate_snapshot(snap: &SceneSnapshot) -> Result<(), SceneError> {
             if mesh.material.base_color.iter().any(|v| !v.is_finite())
                 || !mesh.material.metallic.is_finite()
                 || !mesh.material.roughness.is_finite()
+                || mesh.morph_weights.iter().any(|v| !v.is_finite())
             {
                 return Err(SceneError::InvalidScene(format!(
                     "node {:?} has non-finite material values",
@@ -953,6 +1184,14 @@ fn validate_snapshot(snap: &SceneSnapshot) -> Result<(), SceneError> {
         }
         if let Some(skeleton) = &node.skeleton {
             skeleton::validate_component(skeleton)?;
+        }
+        if let Some(sensor) = &node.raycast_sensor {
+            validate_raycast_sensor(sensor).map_err(|error| {
+                SceneError::InvalidScene(format!(
+                    "node {:?} has an invalid raycast sensor: {error}",
+                    id
+                ))
+            })?;
         }
 
         if id != snap.root {

@@ -1,9 +1,32 @@
 use std::io::Read;
 use std::path::Path;
 
-use fengine_math::Vec3;
+use fengine_math::{Mat4, Vec3};
 
 use crate::SceneError;
+
+/// glTF skin description kept alongside a loaded mesh.
+///
+/// `joint_names` are the skin's joint node names in glTF skin-joint order.
+/// `inverse_bind_matrices` uses the same order and is what maps a vertex from
+/// mesh space into each joint's local bind space.
+#[derive(Debug, Clone, Default)]
+pub struct MeshSkin {
+    pub joint_names: Vec<String>,
+    pub inverse_bind_matrices: Vec<[[f32; 4]; 4]>,
+}
+
+/// Number of skin influences retained per loaded mesh vertex (four glTF sets).
+pub const MAX_MESH_JOINTS: usize = 16;
+/// Memory guard for morph target deltas on a single mesh.
+pub const MAX_MORPH_DELTAS_PER_MESH: usize = 4 * 1024 * 1024;
+
+/// Position/normal delta for one morph target of one vertex.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MeshMorphDelta {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -12,6 +35,10 @@ pub struct MeshVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub color: [f32; 4],
+    /// Up to sixteen joint indices into `MeshSkin::joint_names`.
+    pub joints: [u16; MAX_MESH_JOINTS],
+    /// Skin weights matching `joints`; all zero for static meshes.
+    pub weights: [f32; MAX_MESH_JOINTS],
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +48,89 @@ pub struct MeshData {
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub base_color_texture: Option<([u32; 2], Vec<u8>)>,
+    pub skin: Option<MeshSkin>,
+    /// Default morph weights from glTF `mesh.weights` (`morph_target_count` entries).
+    pub default_morph_weights: Vec<f32>,
+    /// Number of morph targets stored per vertex.
+    pub morph_target_count: usize,
+    /// Vertex-major morph deltas: `vertices.len() * morph_target_count` entries.
+    pub morph_deltas: Vec<MeshMorphDelta>,
+}
+
+/// CPU reference of the GPU skinning formula.
+///
+/// `palette` is indexed by the vertex's joint indices and already contains
+/// `ozz_model_matrix * inverse_bind_matrix` for every skin joint.
+pub fn skin_vertex_position(
+    position: Vec3,
+    joints: [u16; MAX_MESH_JOINTS],
+    weights: [f32; MAX_MESH_JOINTS],
+    palette: &[Mat4],
+) -> Vec3 {
+    if palette.is_empty() {
+        return position;
+    }
+    let mut skinned = Vec3::ZERO;
+    let mut weight_sum = 0.0;
+    for (joint, weight) in joints.into_iter().zip(weights) {
+        if weight == 0.0 {
+            continue;
+        }
+        let Some(matrix) = palette.get(joint as usize) else {
+            continue;
+        };
+        skinned += matrix.transform_point3(position) * weight;
+        weight_sum += weight;
+    }
+    if weight_sum > 0.0 {
+        skinned
+    } else {
+        position
+    }
+}
+
+/// CPU reference of the GPU morph-target formula.
+///
+/// `deltas` uses the same vertex-major layout as `MeshData::morph_deltas`.
+pub fn morph_vertex(
+    position: Vec3,
+    normal: Vec3,
+    deltas: &[MeshMorphDelta],
+    morph_count: usize,
+    vertex_index: usize,
+    weights: &[f32],
+) -> (Vec3, Vec3) {
+    let mut out_pos = position;
+    let mut out_normal = normal;
+    if morph_count == 0 {
+        return (out_pos, out_normal);
+    }
+    let Some(base) = vertex_index.checked_mul(morph_count) else {
+        return (out_pos, out_normal);
+    };
+    for target in 0..morph_count {
+        let weight = weights.get(target).copied().unwrap_or(0.0);
+        if weight == 0.0 {
+            continue;
+        }
+        let Some(delta) = deltas.get(base + target) else {
+            continue;
+        };
+        out_pos += Vec3::from_array(delta.position) * weight;
+        out_normal += Vec3::from_array(delta.normal) * weight;
+    }
+    (out_pos, out_normal)
+}
+
+fn static_vertex(pos: [f32; 3], normal: [f32; 3], uv: [f32; 2], color: [f32; 4]) -> MeshVertex {
+    MeshVertex {
+        pos,
+        normal,
+        uv,
+        color,
+        joints: [0; MAX_MESH_JOINTS],
+        weights: [0.0; MAX_MESH_JOINTS],
+    }
 }
 
 impl MeshData {
@@ -105,12 +215,7 @@ pub fn create_cube() -> MeshData {
     for (normal, corners) in faces {
         let base = vertices.len() as u32;
         for (i, pos) in corners.into_iter().enumerate() {
-            vertices.push(MeshVertex {
-                pos,
-                normal,
-                uv: uvs[i],
-                color: [1.0, 1.0, 1.0, 1.0],
-            });
+            vertices.push(static_vertex(pos, normal, uvs[i], [1.0, 1.0, 1.0, 1.0]));
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
@@ -120,6 +225,10 @@ pub fn create_cube() -> MeshData {
         bounds_min: Vec3::splat(-0.5),
         bounds_max: Vec3::splat(0.5),
         base_color_texture: None,
+        skin: None,
+        default_morph_weights: Vec::new(),
+        morph_target_count: 0,
+        morph_deltas: Vec::new(),
     }
 }
 
@@ -127,30 +236,10 @@ pub fn create_cube() -> MeshData {
 pub fn create_plane(size: f32) -> MeshData {
     let h = size * 0.5;
     let vertices = vec![
-        MeshVertex {
-            pos: [-h, 0.0, h],
-            normal: [0.0, 1.0, 0.0],
-            uv: [0.0, 1.0],
-            color: [1.0; 4],
-        },
-        MeshVertex {
-            pos: [h, 0.0, h],
-            normal: [0.0, 1.0, 0.0],
-            uv: [1.0, 1.0],
-            color: [1.0; 4],
-        },
-        MeshVertex {
-            pos: [h, 0.0, -h],
-            normal: [0.0, 1.0, 0.0],
-            uv: [1.0, 0.0],
-            color: [1.0; 4],
-        },
-        MeshVertex {
-            pos: [-h, 0.0, -h],
-            normal: [0.0, 1.0, 0.0],
-            uv: [0.0, 0.0],
-            color: [1.0; 4],
-        },
+        static_vertex([-h, 0.0, h], [0.0, 1.0, 0.0], [0.0, 1.0], [1.0; 4]),
+        static_vertex([h, 0.0, h], [0.0, 1.0, 0.0], [1.0, 1.0], [1.0; 4]),
+        static_vertex([h, 0.0, -h], [0.0, 1.0, 0.0], [1.0, 0.0], [1.0; 4]),
+        static_vertex([-h, 0.0, -h], [0.0, 1.0, 0.0], [0.0, 0.0], [1.0; 4]),
     ];
     let indices = vec![0, 1, 2, 0, 2, 3];
     MeshData {
@@ -159,6 +248,10 @@ pub fn create_plane(size: f32) -> MeshData {
         bounds_min: Vec3::new(-h, -0.05, -h),
         bounds_max: Vec3::new(h, 0.05, h),
         base_color_texture: None,
+        skin: None,
+        default_morph_weights: Vec::new(),
+        morph_target_count: 0,
+        morph_deltas: Vec::new(),
     }
 }
 
@@ -177,12 +270,12 @@ pub fn create_uv_sphere(stacks: u32, slices: u32) -> MeshData {
             let nx = phi.sin() * theta.cos();
             let ny = phi.cos();
             let nz = phi.sin() * theta.sin();
-            vertices.push(MeshVertex {
-                pos: [nx * radius, ny * radius, nz * radius],
-                normal: [nx, ny, nz],
-                uv: [u, v],
-                color: [1.0, 1.0, 1.0, 1.0],
-            });
+            vertices.push(static_vertex(
+                [nx * radius, ny * radius, nz * radius],
+                [nx, ny, nz],
+                [u, v],
+                [1.0, 1.0, 1.0, 1.0],
+            ));
         }
     }
 
@@ -201,6 +294,10 @@ pub fn create_uv_sphere(stacks: u32, slices: u32) -> MeshData {
         bounds_min: Vec3::splat(-radius),
         bounds_max: Vec3::splat(radius),
         base_color_texture: None,
+        skin: None,
+        default_morph_weights: Vec::new(),
+        morph_target_count: 0,
+        morph_deltas: Vec::new(),
     }
 }
 
@@ -230,6 +327,25 @@ pub fn load_gltf_meshes_with_root(
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         let mut base_color_texture: Option<([u32; 2], Vec<u8>)> = None;
+        let mut morph_deltas: Vec<MeshMorphDelta> = Vec::new();
+        let mesh_skin = find_mesh_skin(&doc, &buffers, mesh.index());
+        let mesh_morph_target_count = mesh
+            .primitives()
+            .map(|prim| prim.morph_targets().len())
+            .max()
+            .unwrap_or(0);
+        let mut default_morph_weights = vec![0.0f32; mesh_morph_target_count];
+        if let Some(weights) = mesh.weights() {
+            for (i, weight) in weights.iter().take(mesh_morph_target_count).enumerate() {
+                if !weight.is_finite() {
+                    return Err(SceneError::GltfLoad(
+                        path_ref.display().to_string(),
+                        format!("mesh {} has non-finite morph weights", mesh.index()),
+                    ));
+                }
+                default_morph_weights[i] = *weight;
+            }
+        }
 
         for prim in mesh.primitives() {
             if prim.mode() != gltf::mesh::Mode::Triangles {
@@ -293,6 +409,77 @@ pub fn load_gltf_meshes_with_root(
                         "too many primitive vertices".into(),
                     )
                 })?;
+            let mut primitive_joints = vec![[0u16; MAX_MESH_JOINTS]; primitive_positions.len()];
+            let mut primitive_weights = vec![[0.0f32; MAX_MESH_JOINTS]; primitive_positions.len()];
+            for set in 0..4usize {
+                if let Some(joints) = reader.read_joints(set as u32) {
+                    for (idx, joint) in joints.into_u16().enumerate() {
+                        if let Some(slot) = primitive_joints.get_mut(idx) {
+                            slot[set * 4..set * 4 + 4].copy_from_slice(&joint);
+                        }
+                    }
+                }
+                if let Some(weights) = reader.read_weights(set as u32) {
+                    for (idx, weight) in weights.into_f32().enumerate() {
+                        if let Some(slot) = primitive_weights.get_mut(idx) {
+                            slot[set * 4..set * 4 + 4].copy_from_slice(&weight);
+                        }
+                    }
+                }
+            }
+            let primitive_morph_len = primitive_positions
+                .len()
+                .checked_mul(mesh_morph_target_count)
+                .filter(|len| *len <= MAX_MORPH_DELTAS_PER_MESH)
+                .ok_or_else(|| {
+                    SceneError::GltfLoad(
+                        path_ref.display().to_string(),
+                        format!("mesh {} has too many morph target deltas", mesh.index()),
+                    )
+                })?;
+            let mut primitive_morph = vec![MeshMorphDelta::default(); primitive_morph_len];
+            for (target_idx, (pos_disp, normal_disp, _)) in reader.read_morph_targets().enumerate()
+            {
+                if target_idx >= mesh_morph_target_count {
+                    break;
+                }
+                if let Some(pos_disp) = pos_disp {
+                    for (idx, delta) in pos_disp.enumerate() {
+                        if delta.iter().any(|v| !v.is_finite()) {
+                            return Err(SceneError::GltfLoad(
+                                path_ref.display().to_string(),
+                                format!(
+                                    "mesh {} contains non-finite morph position deltas",
+                                    mesh.index()
+                                ),
+                            ));
+                        }
+                        if let Some(slot) =
+                            primitive_morph.get_mut(idx * mesh_morph_target_count + target_idx)
+                        {
+                            slot.position = delta;
+                        }
+                    }
+                }
+                if let Some(normal_disp) = normal_disp {
+                    for (idx, delta) in normal_disp.enumerate() {
+                        if delta.iter().any(|v| !v.is_finite()) {
+                            return Err(SceneError::GltfLoad(
+                                path_ref.display().to_string(),
+                                format!(
+                                    "mesh {} contains non-finite morph normal deltas",
+                                    mesh.index()
+                                ),
+                            ));
+                        }
+                        if let Some(slot) =
+                            primitive_morph.get_mut(idx * mesh_morph_target_count + target_idx)
+                        {
+                            slot.normal = delta;
+                        }
+                    }
+                }
+            }
             let base = u32::try_from(vertices.len()).map_err(|_| {
                 SceneError::GltfLoad(
                     path_ref.display().to_string(),
@@ -319,6 +506,50 @@ pub fn load_gltf_meshes_with_root(
             }
             for (idx, pos) in primitive_positions.iter().copied().enumerate() {
                 let vc = vcolors.get(idx).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                let mut joints = [0u16; MAX_MESH_JOINTS];
+                let mut weights = [0.0f32; MAX_MESH_JOINTS];
+                if let Some(skin) = &mesh_skin {
+                    if let (Some(src_joints), Some(src_weights)) =
+                        (primitive_joints.get(idx), primitive_weights.get(idx))
+                    {
+                        let mut weight_sum = 0.0f32;
+                        for k in 0..MAX_MESH_JOINTS {
+                            let weight = src_weights[k];
+                            if !weight.is_finite() {
+                                return Err(SceneError::GltfLoad(
+                                    path_ref.display().to_string(),
+                                    format!(
+                                        "mesh {} contains non-finite skin weights",
+                                        mesh.index()
+                                    ),
+                                ));
+                            }
+                            let weight = weight.max(0.0);
+                            if weight > 0.0 && src_joints[k] as usize >= skin.joint_names.len() {
+                                return Err(SceneError::GltfLoad(
+                                    path_ref.display().to_string(),
+                                    format!(
+                                        "mesh {} references skin joint {} outside {} joints",
+                                        mesh.index(),
+                                        src_joints[k],
+                                        skin.joint_names.len()
+                                    ),
+                                ));
+                            }
+                            joints[k] = src_joints[k];
+                            weights[k] = weight;
+                            weight_sum += weight;
+                        }
+                        if weight_sum > 0.0 {
+                            for weight in &mut weights {
+                                *weight /= weight_sum;
+                            }
+                        } else {
+                            joints = [0; MAX_MESH_JOINTS];
+                            weights = [0.0; MAX_MESH_JOINTS];
+                        }
+                    }
+                }
                 vertices.push(MeshVertex {
                     pos,
                     normal: normals.get(idx).copied().unwrap_or([0.0, 1.0, 0.0]),
@@ -329,7 +560,18 @@ pub fn load_gltf_meshes_with_root(
                         vc[2] * factor[2],
                         vc[3] * factor[3],
                     ],
+                    joints,
+                    weights,
                 });
+                let base_index = idx * mesh_morph_target_count;
+                for target in 0..mesh_morph_target_count {
+                    morph_deltas.push(
+                        primitive_morph
+                            .get(base_index + target)
+                            .copied()
+                            .unwrap_or_default(),
+                    );
+                }
             }
 
             if let Some(ind_reader) = reader.read_indices() {
@@ -388,11 +630,58 @@ pub fn load_gltf_meshes_with_root(
                 bounds_min,
                 bounds_max,
                 base_color_texture,
+                skin: mesh_skin,
+                default_morph_weights,
+                morph_target_count: mesh_morph_target_count,
+                morph_deltas,
             });
         }
     }
 
     Ok(out)
+}
+
+/// Returns the stable joint name used to match glTF skins against ozz
+/// skeletons. Unnamed glTF nodes fall back to `joint_<node index>`.
+pub(crate) fn skin_joint_name(joint: &gltf::Node<'_>) -> String {
+    joint
+        .name()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("joint_{}", joint.index()))
+}
+
+/// Finds the glTF skin used by a node referencing `mesh_index` and reads its
+/// joint names and inverse bind matrices.
+fn find_mesh_skin(
+    doc: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    mesh_index: usize,
+) -> Option<MeshSkin> {
+    let skin = doc.nodes().find_map(|node| {
+        if node.mesh().is_some_and(|mesh| mesh.index() == mesh_index) {
+            node.skin()
+        } else {
+            None
+        }
+    })?;
+    let joint_names: Vec<String> = skin.joints().map(|joint| skin_joint_name(&joint)).collect();
+    if joint_names.is_empty() {
+        return None;
+    }
+    let inverse_bind_matrices = skin
+        .reader(|buffer| Some(&buffers[buffer.index()]))
+        .read_inverse_bind_matrices()
+        .map(|matrices| matrices.collect::<Vec<_>>())
+        .filter(|matrices| {
+            matrices.len() == joint_names.len()
+                && matrices.iter().flatten().flatten().all(|v| v.is_finite())
+        })
+        .unwrap_or_else(|| vec![Mat4::IDENTITY.to_cols_array_2d(); joint_names.len()]);
+    Some(MeshSkin {
+        joint_names,
+        inverse_bind_matrices,
+    })
 }
 
 /// Imports a glTF while constraining every filesystem resource to the selected asset root.

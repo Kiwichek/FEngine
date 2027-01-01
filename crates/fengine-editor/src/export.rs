@@ -2653,6 +2653,7 @@ mod tests {
                 mesh_index: 0,
             },
             material: fengine_scene::MaterialData::default(),
+            morph_weights: Vec::new(),
         });
         let source_json = crate::scene_io::serialize_scene(&world).unwrap();
         let (export_json, models) = normalize_export_scene(&source_json, &root, "assets").unwrap();

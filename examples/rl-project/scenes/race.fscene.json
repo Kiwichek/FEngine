@@ -1,0 +1,268 @@
+{
+  "nodes": [
+    {
+      "value": null,
+      "version": 0
+    },
+    {
+      "value": {
+        "name": "Root",
+        "enabled": true,
+        "transform": {
+          "translation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "parent": null,
+        "children": [
+          {
+            "idx": 2,
+            "version": 1
+          },
+          {
+            "idx": 3,
+            "version": 1
+          },
+          {
+            "idx": 4,
+            "version": 1
+          }
+        ],
+        "mesh_renderer": null,
+        "light": null,
+        "physics": null,
+        "script": null,
+        "skeleton": null,
+        "raycast_sensor": null,
+        "state_extractor": null
+      },
+      "version": 1
+    },
+    {
+      "value": {
+        "name": "Ground",
+        "enabled": true,
+        "transform": {
+          "translation": [
+            0.0,
+            -0.5,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            24.0,
+            1.0,
+            24.0
+          ]
+        },
+        "parent": {
+          "idx": 1,
+          "version": 1
+        },
+        "children": [],
+        "mesh_renderer": {
+          "mesh": "Cube",
+          "material": {
+            "base_color": [
+              0.22,
+              0.25,
+              0.3,
+              1.0
+            ],
+            "metallic": 0.05,
+            "roughness": 0.85
+          }
+        },
+        "light": null,
+        "physics": {
+          "body_type": "Static",
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ],
+          "restitution": 0.1,
+          "friction": 0.9,
+          "initial_velocity": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "script": null,
+        "skeleton": null,
+        "raycast_sensor": null,
+        "state_extractor": null
+      },
+      "version": 1
+    },
+    {
+      "value": {
+        "name": "Obstacle",
+        "enabled": true,
+        "transform": {
+          "translation": [
+            0.0,
+            0.5,
+            -4.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "parent": {
+          "idx": 1,
+          "version": 1
+        },
+        "children": [],
+        "mesh_renderer": {
+          "mesh": "Cube",
+          "material": {
+            "base_color": [
+              0.3,
+              0.72,
+              0.95,
+              1.0
+            ],
+            "metallic": 0.2,
+            "roughness": 0.4
+          }
+        },
+        "light": null,
+        "physics": {
+          "body_type": "Dynamic",
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ],
+          "restitution": 0.2,
+          "friction": 0.6,
+          "initial_velocity": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "script": null,
+        "skeleton": null,
+        "raycast_sensor": null,
+        "state_extractor": null
+      },
+      "version": 1
+    },
+    {
+      "value": {
+        "name": "Car",
+        "enabled": true,
+        "transform": {
+          "translation": [
+            0.0,
+            0.5,
+            0.0
+          ],
+          "rotation": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "parent": {
+          "idx": 1,
+          "version": 1
+        },
+        "children": [],
+        "mesh_renderer": {
+          "mesh": "Cube",
+          "material": {
+            "base_color": [
+              0.92,
+              0.45,
+              0.22,
+              1.0
+            ],
+            "metallic": 0.2,
+            "roughness": 0.35
+          }
+        },
+        "light": null,
+        "physics": {
+          "body_type": "Dynamic",
+          "half_extents": [
+            0.5,
+            0.5,
+            0.5
+          ],
+          "restitution": 0.1,
+          "friction": 0.5,
+          "initial_velocity": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "script": null,
+        "skeleton": null,
+        "raycast_sensor": {
+          "ray_count": 9,
+          "fov_degrees": 180.0,
+          "max_distance": 12.0,
+          "yaw_degrees": 0.0,
+          "pitch_degrees": 0.0,
+          "origin_offset": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "state_extractor": {
+          "position": true,
+          "rotation": true,
+          "linear_velocity": true,
+          "angular_velocity": true,
+          "target": {
+            "idx": 3,
+            "version": 1
+          }
+        }
+      },
+      "version": 1
+    }
+  ],
+  "root": {
+    "idx": 1,
+    "version": 1
+  }
+}

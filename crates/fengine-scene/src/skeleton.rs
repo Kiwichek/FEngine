@@ -4,16 +4,16 @@
 //! ozz resources and the sampled pose live in `OzzAnimationPlayer`, allowing a
 //! scene snapshot to stay small and serde-compatible with older scenes.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 use fengine_math::{Mat4, Vec3};
 use ozz_animation_rs::{
-    Animation, LocalToModelJobRef, SamplingContext, SamplingJob, Skeleton, SoaTransform,
+    Animation, LocalToModelJobRef, SamplingContext, SamplingJobArc, Skeleton, SoaTransform,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::morph::MorphClip;
 use crate::SceneError;
 
 const MAX_OZZ_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
@@ -25,6 +25,9 @@ pub struct SkeletonComponent {
     pub skeleton_path: String,
     #[serde(default)]
     pub animation_path: Option<String>,
+    /// Optional `.morph.json` sidecar animating morph target weights.
+    #[serde(default)]
+    pub morph_animation_path: Option<String>,
     #[serde(default = "default_playback_speed")]
     pub playback_speed: f32,
     #[serde(default = "default_looping")]
@@ -50,6 +53,7 @@ impl Default for SkeletonComponent {
         Self {
             skeleton_path: String::new(),
             animation_path: None,
+            morph_animation_path: None,
             playback_speed: default_playback_speed(),
             looping: default_looping(),
             playing: default_playing(),
@@ -67,12 +71,17 @@ pub struct OzzJoint {
 }
 
 /// Loaded skeleton, animation sampler and model-space pose.
+///
+/// Shared resources use `Arc`/`RwLock` (not `Rc`/`RefCell`) so a loaded
+/// animation player — and with it `SceneWorld` and `fengine_sim::World` — can
+/// be sent to worker threads for headless parallel simulation.
 pub struct OzzAnimationPlayer {
     component: SkeletonComponent,
-    skeleton: Rc<Skeleton>,
-    animation: Option<Rc<Animation>>,
-    sampling_job: Option<SamplingJob>,
-    sampled_output: Option<Rc<RefCell<Vec<SoaTransform>>>>,
+    skeleton: Arc<Skeleton>,
+    animation: Option<Arc<Animation>>,
+    morph_clip: Option<MorphClip>,
+    sampling_job: Option<SamplingJobArc>,
+    sampled_output: Option<Arc<RwLock<Vec<SoaTransform>>>>,
     model_matrices: Vec<Mat4>,
     time_seconds: f32,
     joints: Vec<OzzJoint>,
@@ -119,12 +128,19 @@ impl OzzAnimationPlayer {
                     ),
                 ));
             }
-            Some(Rc::new(animation))
+            Some(Arc::new(animation))
         } else {
             None
         };
 
-        let skeleton = Rc::new(skeleton);
+        let morph_clip = if let Some(path) = component.morph_animation_path.as_deref() {
+            let path = regular_resource_path(path, "morph clip")?;
+            Some(MorphClip::load(&path)?)
+        } else {
+            None
+        };
+
+        let skeleton = Arc::new(skeleton);
         let joints = (0..skeleton.num_joints())
             .map(|index| OzzJoint {
                 index,
@@ -143,6 +159,7 @@ impl OzzAnimationPlayer {
             component: component.clone(),
             skeleton,
             animation,
+            morph_clip,
             sampling_job: None,
             sampled_output: None,
             model_matrices: Vec::new(),
@@ -173,13 +190,20 @@ impl OzzAnimationPlayer {
         if !dt.is_finite() || dt <= 0.0 || !self.component.playing {
             return Ok(());
         }
-        let Some(animation) = self.animation.as_ref() else {
+        let duration = self
+            .animation
+            .as_ref()
+            .map(|animation| animation.duration())
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+            .or_else(|| {
+                self.morph_clip
+                    .as_ref()
+                    .map(|clip| clip.duration)
+                    .filter(|duration| duration.is_finite() && *duration > 0.0)
+            });
+        let Some(duration) = duration else {
             return Ok(());
         };
-        let duration = animation.duration();
-        if !duration.is_finite() || duration <= 0.0 {
-            return Ok(());
-        }
         self.time_seconds += dt * self.component.playback_speed;
         if self.component.looping {
             self.time_seconds = self.time_seconds.rem_euclid(duration);
@@ -187,19 +211,36 @@ impl OzzAnimationPlayer {
             self.time_seconds = self.time_seconds.clamp(0.0, duration);
         }
 
-        let ratio = (self.time_seconds / duration).clamp(0.0, 1.0);
-        let job = self
-            .sampling_job
-            .as_mut()
-            .ok_or_else(|| SceneError::InvalidScene("ozz sampler was not initialized".into()))?;
-        job.set_ratio(ratio);
-        job.run().map_err(|error| {
-            SceneError::OzzLoad(
-                self.component.animation_path.clone().unwrap_or_default(),
-                format!("sampling failed: {error}"),
-            )
-        })?;
-        self.compute_model_pose()
+        if self.animation.is_some() {
+            let ratio = (self.time_seconds / duration).clamp(0.0, 1.0);
+            let job = self.sampling_job.as_mut().ok_or_else(|| {
+                SceneError::InvalidScene("ozz sampler was not initialized".into())
+            })?;
+            job.set_ratio(ratio);
+            job.run().map_err(|error| {
+                SceneError::OzzLoad(
+                    self.component.animation_path.clone().unwrap_or_default(),
+                    format!("sampling failed: {error}"),
+                )
+            })?;
+            self.compute_model_pose()?;
+        }
+        Ok(())
+    }
+
+    /// Samples the optional morph weight clip at the current clip time.
+    ///
+    /// Returns `(node_name, weights)` pairs that `SceneWorld` applies to
+    /// matching mesh renderer nodes.
+    pub fn sample_morph_channels(&self) -> Vec<(String, Vec<f32>)> {
+        let Some(clip) = self.morph_clip.as_ref() else {
+            return Vec::new();
+        };
+        let duration = clip.duration;
+        if !duration.is_finite() || duration <= 0.0 {
+            return Vec::new();
+        }
+        clip.sample((self.time_seconds / duration).clamp(0.0, 1.0))
     }
 
     /// Returns world-independent line segments from each joint to its parent.
@@ -239,11 +280,11 @@ impl OzzAnimationPlayer {
                 return Ok(());
             }
         };
-        let output = Rc::new(RefCell::new(vec![
+        let output = Arc::new(RwLock::new(vec![
             SoaTransform::default();
             animation.num_soa_tracks()
         ]));
-        let mut job = SamplingJob::default();
+        let mut job = SamplingJobArc::default();
         job.set_animation(animation.clone());
         job.set_context(SamplingContext::from_animation(&animation));
         job.set_output(output.clone());
@@ -262,7 +303,10 @@ impl OzzAnimationPlayer {
     fn compute_model_pose(&mut self) -> Result<(), SceneError> {
         let mut locals = self.skeleton.joint_rest_poses().to_vec();
         if let Some(output) = &self.sampled_output {
-            let sampled = output.borrow();
+            let sampled = match output.read() {
+                Ok(sampled) => sampled,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             let count = sampled.len().min(locals.len());
             locals[..count].copy_from_slice(&sampled[..count]);
         }
@@ -296,6 +340,10 @@ pub(crate) fn validate_component(component: &SkeletonComponent) -> Result<(), Sc
     if component.skeleton_path.contains('\0')
         || component
             .animation_path
+            .as_deref()
+            .is_some_and(|path| path.contains('\0'))
+        || component
+            .morph_animation_path
             .as_deref()
             .is_some_and(|path| path.contains('\0'))
     {

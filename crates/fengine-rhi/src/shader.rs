@@ -2,8 +2,12 @@ use crate::RhiError;
 
 /// Compiles WGSL source into SPIR-V words for Vulkan (`ash`).
 pub fn compile_wgsl_to_spirv(wgsl: &str, label: &str) -> Result<Vec<u32>, RhiError> {
-    let module = naga::front::wgsl::parse_str(wgsl)
-        .map_err(|e| RhiError::Shader(format!("{label} WGSL parse error: {}", e.emit_to_string(wgsl))))?;
+    let module = naga::front::wgsl::parse_str(wgsl).map_err(|e| {
+        RhiError::Shader(format!(
+            "{label} WGSL parse error: {}",
+            e.emit_to_string(wgsl)
+        ))
+    })?;
 
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -25,8 +29,12 @@ pub fn compile_wgsl_to_spirv(wgsl: &str, label: &str) -> Result<Vec<u32>, RhiErr
 
 /// Compiles WGSL source into Metal Shading Language (MSL) for iOS/macOS (`objc2-metal`).
 pub fn compile_wgsl_to_msl(wgsl: &str, label: &str) -> Result<String, RhiError> {
-    let module = naga::front::wgsl::parse_str(wgsl)
-        .map_err(|e| RhiError::Shader(format!("{label} WGSL parse error: {}", e.emit_to_string(wgsl))))?;
+    let module = naga::front::wgsl::parse_str(wgsl).map_err(|e| {
+        RhiError::Shader(format!(
+            "{label} WGSL parse error: {}",
+            e.emit_to_string(wgsl)
+        ))
+    })?;
 
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),

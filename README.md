@@ -6,6 +6,7 @@ Mobile & Desktop 3D Game Engine in Rust with a built-in Scene Editor.
 - **Graphics (RHI):** `ash` (Vulkan for Windows/Android), `objc2-metal` (Metal for iOS/macOS), `naga` (WGSL -> SPIR-V / MSL)
 - **Math:** `glam`
 - **Physics:** `rapier3d`
+- **Simulation core:** `fengine-sim` (headless, no window/GPU dependencies)
 - **Audio:** `kira`
 - **Scripting:** Luau (`mlua`)
 - **3D Assets:** `gltf`
@@ -18,6 +19,177 @@ All crates are vendored offline in `libs/`.
 ```powershell
 cargo run -p fengine-editor --offline
 ```
+
+## Headless simulation (AI / RL training)
+
+The world tick — Luau `on_update(dt)`, animation sampling, Rapier3D physics
+and transform sync — lives in `fengine-sim`, which does not depend on
+`winit`, `ash`/Vulkan, Metal, `egui` or audio. The windowed runtime
+(`fengine-core`) calls the same `World::step(dt)` every frame, so windowed
+and headless runs share one simulation implementation.
+
+Run the built-in demo (ground + falling boxes + a Luau heartbeat) with 100
+independent worlds spread over the CPU cores:
+
+```powershell
+cargo run -p fengine-headless --release --offline -- --instances 100 --steps 600
+```
+
+Run a scene saved by the Editor together with its script:
+
+```powershell
+cargo run -p fengine-headless --release --offline -- `
+  --scene scenes\main.fscene.json --script scripts\main.luau `
+  --instances 100 --steps 1000 --threads 8
+```
+
+`--help` lists every option (`--instances`, `--steps`, `--dt`, `--threads`,
+`--scene`, `--script`). The runner prints wall time, throughput, the realtime
+factor and checks that all instances end with the same state digest.
+
+From Rust code:
+
+```rust
+use fengine_sim::{Scenario, World, FIXED_DT};
+
+let mut scenario = Scenario::from_scene_file("scenes/main.fscene.json")?;
+scenario.add_script_file("scripts/main.luau")?;
+
+let mut world = scenario.spawn()?; // fresh, independent copy
+world.step(FIXED_DT);              // scripts -> animations -> physics
+world.advance(1.0, FIXED_DT);      // 60 fixed steps
+```
+
+`Scenario` reads and validates the scene and scripts once and can spawn any
+number of identical `World`s. Both types are `Send` (`Scenario` is also
+`Sync`), so worlds can be moved to and stepped on separate threads. `World`
+exposes `scene`, `script`, `physics_paused` and `scripts_paused` — the same
+state the editor and player see through `EngineContext`.
+
+## Sensors and observations (AI inputs)
+
+Nodes can carry two sensor components. Both are edited in the Editor inspector
+(`+ Add Component`) and saved with the scene JSON:
+
+- **Raycast Sensor (Lidar)** — a horizontal fan of Rapier3D rays
+  (`ray_count`, `fov_degrees`, `max_distance`, `yaw_degrees`,
+  `pitch_degrees`, `origin_offset`). Local forward is `-Z`; the node's own
+  rigid body is ignored, so a car can keep its lidar on the same node as its
+  chassis. Misses report `max_distance`. The Editor viewport draws every ray
+  and its hit point live, and the inspector shows a numeric preview.
+- **State Extractor (Observation)** — packs world position (3), world rotation
+  quaternion (4), world linear velocity (3), world angular velocity (3) and,
+  optionally, the vector and distance to a target node (4) into a flat
+  `Vec<f32>`.
+
+Read observations from the simulation (after `World::step`):
+
+```rust
+let obs: Vec<f32> = world.observe(robot_node); // state extractor + lidar distances
+let all: Vec<f32> = world.observe_all();       // every enabled node with sensors, in scene order
+```
+
+Per-node layout: `[state extractor values..., raycast distances...]` (see
+`fengine_scene::StateExtractorComponent` for the exact state order). A
+disabled node produces no observation; a missing target contributes four
+zeros so the vector size stays stable.
+
+## Reinforcement-learning episodes (Luau API)
+
+Luau scripts can drive the training loop through the usual RL concepts:
+
+| Luau | Meaning |
+| --- | --- |
+| `on_reset()` | Called by `World::reset_episode()` after the scene was restored to its initial snapshot — reset script state and/or randomize obstacles. |
+| `apply_action(actions)` | Called by `World::apply_action(&[f32])` with a 1-based array of numbers (gas, steering, jump, ...). |
+| `add_reward(value)` | Accumulates reward for the current episode (also `engine.add_reward`). |
+| `finish_episode(done)` | Marks the episode as finished (`done` defaults to `true`; also `engine.finish_episode`). |
+| `engine.set_translation(name, x, y, z)` | Teleports the first node with that name (its rigid body too; dynamic velocities are zeroed). |
+| `engine.set_velocity(name, vx, vy, vz)` | Sets the linear velocity of a dynamic rigid body (e.g. throttle / steering). |
+
+```lua
+-- scripts/drive.luau
+local steps_in_episode = 0
+
+function on_reset()
+    steps_in_episode = 0
+    -- domain randomization: move the obstacle to a random lane
+    engine.set_translation("Obstacle", math.random(-4, 4), 0.5, -8)
+end
+
+function apply_action(actions)
+    -- actions = { throttle, steering, jump } from the neural network
+    engine.set_velocity("Car", actions[1] * 10.0, 0.0, actions[2] * 10.0)
+end
+
+function on_update(dt)
+    steps_in_episode += 1
+    add_reward(0.01) -- survival reward
+    if steps_in_episode >= 600 then
+        finish_episode(true)
+    end
+end
+```
+
+```rust
+let mut world = scenario.spawn()?;
+loop {
+    world.reset_episode();              // scene snapshot + on_reset()
+    while !world.done() {
+        let action = policy(world.observe(robot)); // e.g. [throttle, steering, jump]
+        world.apply_action(&action);               // -> apply_action(actions)
+        world.step(FIXED_DT);
+    }
+    let episode_reward = world.reward();
+}
+```
+
+`World::reset_episode()` restores the scene snapshot captured when the world
+was created (or by `World::capture_initial_state()`), rewinds `tick()` /
+`elapsed()`, clears reward and `done`, then runs `on_reset()`. Scene commands
+issued from Lua are applied immediately by `apply_action` / `reset_episode`
+and at the end of the script phase of every `step`.
+
+## Python bridge (`crates/fengine-py`)
+
+`fengine-py` is a PyO3 + rust-numpy extension module (built with
+[maturin](https://www.maturin.rs/)) that turns a project into a vectorised RL
+environment:
+
+```powershell
+cd crates\fengine-py
+maturin build --release --out dist
+pip install --force-reinstall dist\fengine-*.whl
+# or, inside a virtualenv:  maturin develop --release
+```
+
+```python
+import fengine
+import numpy as np
+
+env = fengine.VecEnv("examples/rl-project/project.fproj", num_envs=64)
+obs = env.reset()                                        # float32 (64, obs_dim)
+obs, rewards, dones = env.step(actions)                  # actions: float32 (64, action_dim)
+```
+
+- The `.fproj` manifest is read once; its scene and entry script are validated
+  and turned into a `Scenario`, then `num_envs` independent worlds are spawned.
+- `step(actions)` releases the GIL and steps the pool in parallel with rayon.
+  Each row goes to Luau `apply_action(actions)`; `rewards` is the reward
+  collected during this step (`add_reward` delta); `dones` comes from
+  `finish_episode(...)`. Finished worlds are reset automatically
+  (`reset_episode()` → `on_reset()`); their returned observation is the first
+  observation of the new episode.
+- Results come back as owned numpy arrays (`float32` / `bool`) — the
+  observation buffer is reshaped, not copied again.
+- Also available: `env.reset()`, `env.observe()`, `env.num_envs`,
+  `env.obs_dim`, `env.action_dim`, `env.dt`. A scene without sensors raises
+  `ValueError`.
+- Demo: `examples/rl-project` (car + obstacle + lidar/state extractor + RL
+  script) and `crates/fengine-py/examples/random_rollout.py`.
+- Build requirements: Python 3.9+ with development libraries, Rust toolchain,
+  `maturin` (`pip install maturin`). The new crates (pyo3, numpy, rayon and
+  their dependencies) are vendored in `libs/` like the rest of the workspace.
 
 ## Hot reload
 

@@ -24,7 +24,18 @@ pub enum RhiError {
     Shader(String),
 }
 
-/// 3D mesh vertex for forward PBR-lite rendering.
+pub const MAX_SCENE_SKIN_MATRICES: usize = 16_384;
+pub const MAX_SCENE_MORPH_WEIGHTS: usize = 8_192;
+pub const MAX_SCENE_SKIN_INFLUENCES: usize = 16;
+
+/// Padded to `vec4` lanes to match the WGSL storage layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SceneMorphDelta {
+    pub position: [f32; 4],
+    pub normal: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct SceneVertex {
@@ -32,18 +43,21 @@ pub struct SceneVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub color: [f32; 4],
+    pub joints: [u16; MAX_SCENE_SKIN_INFLUENCES],
+    pub weights: [f32; MAX_SCENE_SKIN_INFLUENCES],
 }
 
-/// Mesh geometry upload request (cached on GPU by `key`).
 #[derive(Clone, Debug)]
 pub struct SceneMeshUpload {
     pub key: u64,
     pub vertices: Vec<SceneVertex>,
     pub indices: Vec<u32>,
     pub base_color_texture: Option<([u32; 2], Vec<u8>)>,
+    pub morph_count: u32,
+    /// Vertex-major: `vertices.len() * morph_count` entries.
+    pub morph_deltas: Vec<SceneMorphDelta>,
 }
 
-/// A single 3D draw call in the scene viewport.
 #[derive(Clone, Debug)]
 pub struct SceneDrawItem {
     pub mesh_key: u64,
@@ -54,16 +68,18 @@ pub struct SceneDrawItem {
     pub selected: bool,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    pub skin_offset: u32,
+    pub skin_count: u32,
+    pub morph_offset: u32,
+    pub morph_count: u32,
 }
 
-/// Line-segment debug polyline in world space.
 #[derive(Clone, Debug)]
 pub struct DebugLineList {
     pub segments: Vec<([f32; 3], [f32; 3])>,
     pub color: [f32; 4],
 }
 
-/// Frame parameters for the 3D scene viewport pass.
 #[derive(Clone, Debug)]
 pub struct SceneFrameDrawData {
     pub viewport_size: [u32; 2],
@@ -79,6 +95,8 @@ pub struct SceneFrameDrawData {
     pub meshes_to_upload: Vec<SceneMeshUpload>,
     pub items: Vec<SceneDrawItem>,
     pub debug_lines: Vec<DebugLineList>,
+    pub skin_palettes: Vec<[[f32; 4]; 4]>,
+    pub morph_weights: Vec<f32>,
 }
 
 impl Default for SceneFrameDrawData {
@@ -97,11 +115,12 @@ impl Default for SceneFrameDrawData {
             meshes_to_upload: Vec::new(),
             items: Vec::new(),
             debug_lines: Vec::new(),
+            skin_palettes: Vec::new(),
+            morph_weights: Vec::new(),
         }
     }
 }
 
-/// Backend-agnostic 2D UI vertex (matches `egui::epaint::Vertex`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct UiVertex {
@@ -110,7 +129,6 @@ pub struct UiVertex {
     pub color: [u8; 4],
 }
 
-/// Backend-agnostic UI texture update.
 pub struct UiTextureUpdate {
     pub id: u64,
     pub pos: Option<[u32; 2]>,
@@ -118,7 +136,6 @@ pub struct UiTextureUpdate {
     pub rgba8: Vec<u8>,
 }
 
-/// Backend-agnostic UI draw mesh.
 pub struct UiDrawMesh {
     pub clip_rect: [f32; 4],
     pub texture_id: u64,
@@ -126,7 +143,6 @@ pub struct UiDrawMesh {
     pub indices: Vec<u32>,
 }
 
-/// All UI data needed to render a single frame.
 #[derive(Default)]
 pub struct UiFrameDrawData {
     pub screen_size_points: [f32; 2],
@@ -136,9 +152,25 @@ pub struct UiFrameDrawData {
     pub meshes: Vec<UiDrawMesh>,
 }
 
-/// Platform-selected graphics context.
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
 pub type RhiContext = vulkan::VulkanContext;
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub type RhiContext = metal::MetalContext;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_vertex_skinning_layout_matches_pipeline_attributes() {
+        assert_eq!(std::mem::size_of::<SceneVertex>(), 144);
+        assert_eq!(std::mem::offset_of!(SceneVertex, pos), 0);
+        assert_eq!(std::mem::offset_of!(SceneVertex, normal), 12);
+        assert_eq!(std::mem::offset_of!(SceneVertex, uv), 24);
+        assert_eq!(std::mem::offset_of!(SceneVertex, color), 32);
+        assert_eq!(std::mem::offset_of!(SceneVertex, joints), 48);
+        assert_eq!(std::mem::offset_of!(SceneVertex, weights), 80);
+        assert_eq!(std::mem::size_of::<SceneMorphDelta>(), 32);
+    }
+}

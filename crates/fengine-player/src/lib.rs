@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 use fengine_core::{init_engine_logger, EngineConfig, EngineContext, GameCallbacks};
 use fengine_math::{Mat4, Vec3};
-use fengine_rhi::{SceneDrawItem, SceneFrameDrawData, SceneMeshUpload, SceneVertex};
+use fengine_rhi::{
+    SceneDrawItem, SceneFrameDrawData, SceneMeshUpload, SceneMorphDelta, SceneVertex,
+    MAX_SCENE_MORPH_WEIGHTS, MAX_SCENE_SKIN_MATRICES,
+};
 use fengine_scene::mesh::{
     create_cube, create_plane, create_uv_sphere, load_gltf_meshes, MeshData,
 };
@@ -451,10 +454,26 @@ impl PlayerMeshCache {
                             normal: v.normal,
                             uv: v.uv,
                             color: v.color,
+                            joints: v.joints,
+                            weights: v.weights,
                         })
                         .collect(),
                     indices: data.indices.clone(),
                     base_color_texture: data.base_color_texture.clone(),
+                    morph_count: data.morph_target_count as u32,
+                    morph_deltas: data
+                        .morph_deltas
+                        .iter()
+                        .map(|delta| SceneMorphDelta {
+                            position: [
+                                delta.position[0],
+                                delta.position[1],
+                                delta.position[2],
+                                0.0,
+                            ],
+                            normal: [delta.normal[0], delta.normal[1], delta.normal[2], 0.0],
+                        })
+                        .collect(),
                 });
             }
         }
@@ -463,6 +482,21 @@ impl PlayerMeshCache {
 }
 
 fn mesh_data_size(mesh: &MeshData) -> Option<usize> {
+    let skin_bytes = mesh.skin.as_ref().map_or(0, |skin| {
+        skin.inverse_bind_matrices
+            .len()
+            .saturating_mul(std::mem::size_of::<[[f32; 4]; 4]>())
+            .saturating_add(
+                skin.joint_names
+                    .iter()
+                    .map(|name| name.len())
+                    .sum::<usize>(),
+            )
+    });
+    let morph_bytes = mesh
+        .morph_deltas
+        .len()
+        .saturating_mul(std::mem::size_of::<fengine_scene::mesh::MeshMorphDelta>());
     mesh.vertices
         .len()
         .checked_mul(std::mem::size_of::<fengine_scene::mesh::MeshVertex>())?
@@ -471,7 +505,9 @@ fn mesh_data_size(mesh: &MeshData) -> Option<usize> {
             mesh.base_color_texture
                 .as_ref()
                 .map_or(0, |(_, pixels)| pixels.len()),
-        )
+        )?
+        .checked_add(skin_bytes)?
+        .checked_add(morph_bytes)
 }
 
 pub struct PlayerApp {
@@ -545,6 +581,8 @@ impl GameCallbacks for PlayerApp {
                 let mut point_light_range = 0.0f32;
                 let mut point_light_color = [0.0f32; 3];
                 let mut items = Vec::new();
+                let mut skin_palettes: Vec<[[f32; 4]; 4]> = Vec::new();
+                let mut frame_morph_weights: Vec<f32> = Vec::new();
 
                 let ids: Vec<NodeId> = engine.scene.nodes.keys().collect();
                 for id in ids {
@@ -585,12 +623,56 @@ impl GameCallbacks for PlayerApp {
                     }
                     if let Some(mr) = &node.mesh_renderer {
                         let mesh_key = self.meshes.key_for(&self.project_root, &mr.mesh);
-                        let (bmin, bmax) = self
-                            .meshes
-                            .cpu_meshes
-                            .get(&mesh_key)
+                        let cpu_mesh = self.meshes.cpu_meshes.get(&mesh_key);
+                        let (bmin, bmax) = cpu_mesh
                             .map(|m| (m.bounds_min.to_array(), m.bounds_max.to_array()))
                             .unwrap_or(([-0.5; 3], [0.5; 3]));
+                        let (skin_offset, skin_count) = cpu_mesh
+                            .and_then(|mesh| mesh.skin.as_ref())
+                            .and_then(|skin| engine.scene.skin_palette(id, skin))
+                            .filter(|palette| {
+                                !palette.is_empty()
+                                    && skin_palettes
+                                        .len()
+                                        .checked_add(palette.len())
+                                        .is_some_and(|len| len <= MAX_SCENE_SKIN_MATRICES)
+                            })
+                            .map(|palette| {
+                                let offset = skin_palettes.len() as u32;
+                                let count = palette.len() as u32;
+                                skin_palettes.extend(palette.iter().map(|m| m.to_cols_array_2d()));
+                                (offset, count)
+                            })
+                            .unwrap_or((0, 0));
+                        let (morph_offset, morph_count) = cpu_mesh
+                            .filter(|mesh| mesh.morph_target_count > 0)
+                            .and_then(|mesh| {
+                                let count = mesh.morph_target_count;
+                                let weights: Vec<f32> = (0..count)
+                                    .map(|i| {
+                                        if mr.morph_weights.is_empty() {
+                                            mesh.default_morph_weights
+                                                .get(i)
+                                                .copied()
+                                                .unwrap_or(0.0)
+                                        } else {
+                                            mr.morph_weights.get(i).copied().unwrap_or_else(|| {
+                                                mesh.default_morph_weights
+                                                    .get(i)
+                                                    .copied()
+                                                    .unwrap_or(0.0)
+                                            })
+                                        }
+                                    })
+                                    .collect();
+                                let len = frame_morph_weights.len().checked_add(count)?;
+                                (len <= MAX_SCENE_MORPH_WEIGHTS).then(|| {
+                                    let offset = frame_morph_weights.len() as u32;
+                                    frame_morph_weights.extend(weights);
+                                    (offset, count as u32)
+                                })
+                            })
+                            .unwrap_or((0, 0));
                         items.push(SceneDrawItem {
                             mesh_key,
                             model: engine.scene.world_matrix(id).to_cols_array_2d(),
@@ -600,6 +682,10 @@ impl GameCallbacks for PlayerApp {
                             selected: false,
                             bounds_min: bmin,
                             bounds_max: bmax,
+                            skin_offset,
+                            skin_count,
+                            morph_offset,
+                            morph_count,
                         });
                     }
                 }
@@ -618,6 +704,8 @@ impl GameCallbacks for PlayerApp {
                     meshes_to_upload: self.meshes.drain_pending(),
                     items,
                     debug_lines: Vec::new(),
+                    skin_palettes,
+                    morph_weights: frame_morph_weights,
                 });
             });
     }
@@ -795,7 +883,6 @@ fn build_player(project_root: PathBuf) -> (EngineConfig, PlayerApp) {
         }
     };
 
-    let _ = Quat::IDENTITY;
     let config = EngineConfig {
         title: manifest.name.clone(),
         width: 1280,

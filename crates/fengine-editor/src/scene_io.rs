@@ -182,6 +182,7 @@ fn validate_snapshot(snapshot: &SceneSnapshot) -> Result<(), String> {
                 .any(|v| !v.is_finite() || v.abs() > 1.0e6)
                 || !mesh.material.metallic.is_finite()
                 || !mesh.material.roughness.is_finite()
+                || mesh.morph_weights.iter().any(|v| !v.is_finite())
                 || matches!(&mesh.mesh, MeshKind::Gltf { path, .. } if path.contains('\0'))
             {
                 return Err(format!("node {:?} has invalid mesh or material data", id));
@@ -210,6 +211,10 @@ fn validate_snapshot(snapshot: &SceneSnapshot) -> Result<(), String> {
             {
                 return Err(format!("node {:?} has invalid physics data", id));
             }
+        }
+        if let Some(sensor) = &node.raycast_sensor {
+            fengine_scene::validate_raycast_sensor(sensor)
+                .map_err(|error| format!("node {:?} has invalid raycast sensor: {error}", id))?;
         }
         if let Some(skeleton) = &node.skeleton {
             validate_skeleton_component(skeleton)?;
@@ -266,6 +271,10 @@ fn validate_skeleton_component(component: &SkeletonComponent) -> Result<(), Stri
         .animation_path
         .as_deref()
         .is_some_and(|path| path.contains('\0'))
+        || component
+            .morph_animation_path
+            .as_deref()
+            .is_some_and(|path| path.contains('\0'))
     {
         return Err("skeleton component has an invalid animation path".to_string());
     }

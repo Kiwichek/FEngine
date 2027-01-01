@@ -15,7 +15,10 @@ use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use egui_snarl::Snarl;
 use fengine_core::{init_engine_logger, EngineConfig, EngineContext, GameCallbacks};
 use fengine_math::{Transform, Vec3};
-use fengine_rhi::{DebugLineList, SceneDrawItem, SceneFrameDrawData, SceneMeshUpload, SceneVertex};
+use fengine_rhi::{
+    DebugLineList, SceneDrawItem, SceneFrameDrawData, SceneMeshUpload, SceneMorphDelta,
+    SceneVertex, MAX_SCENE_MORPH_WEIGHTS, MAX_SCENE_SKIN_MATRICES,
+};
 use fengine_scene::mesh::{
     create_cube, create_plane, create_uv_sphere, load_gltf_meshes, MeshData,
 };
@@ -219,6 +222,16 @@ impl MeshCache {
                         normal: v.normal,
                         uv: v.uv,
                         color: v.color,
+                        joints: v.joints,
+                        weights: v.weights,
+                    })
+                    .collect();
+                let morph_deltas = data
+                    .morph_deltas
+                    .iter()
+                    .map(|delta| SceneMorphDelta {
+                        position: [delta.position[0], delta.position[1], delta.position[2], 0.0],
+                        normal: [delta.normal[0], delta.normal[1], delta.normal[2], 0.0],
                     })
                     .collect();
                 uploads.push(SceneMeshUpload {
@@ -226,6 +239,8 @@ impl MeshCache {
                     vertices,
                     indices: data.indices.clone(),
                     base_color_texture: data.base_color_texture.clone(),
+                    morph_count: data.morph_target_count as u32,
+                    morph_deltas,
                 });
             }
         }
@@ -420,6 +435,7 @@ impl FEngineEditor {
                     metallic: 0.05,
                     roughness: 0.85,
                 },
+                morph_weights: Vec::new(),
             });
             n.physics = Some(PhysicsComponent {
                 body_type: PhysicsBodyType::Static,
@@ -440,6 +456,7 @@ impl FEngineEditor {
                     metallic: 0.2,
                     roughness: 0.35,
                 },
+                morph_weights: Vec::new(),
             });
             n.physics = Some(PhysicsComponent::default());
         }
@@ -454,6 +471,7 @@ impl FEngineEditor {
                     metallic: 0.85,
                     roughness: 0.22,
                 },
+                morph_weights: Vec::new(),
             });
         }
 
@@ -882,6 +900,40 @@ impl<'a, 'b> TabViewer for EditorTabViewer<'a, 'b> {
                             );
                         }
                     }
+                    AssetAction::BakeOzz(path) => {
+                        if let Err(error) = gltf_safety::preflight_gltf_editor_model(
+                            &path,
+                            self.editor.vfs.project_root(),
+                        ) {
+                            log::error!("glTF -> .ozz bake rejected: {error}");
+                            return;
+                        }
+                        let resolved_path = match gltf_safety::resolve_editor_model_path(
+                            &path,
+                            self.editor.vfs.project_root(),
+                        ) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                log::error!("glTF -> .ozz bake rejected: {error}");
+                                return;
+                            }
+                        };
+                        let out_dir = resolved_path
+                            .parent()
+                            .unwrap_or(self.editor.vfs.project_root());
+                        match fengine_scene::ozz_bake::bake_gltf_to_ozz(&resolved_path, out_dir) {
+                            Ok(baked) => {
+                                log::info!(
+                                    "Baked {} ({} animations) to {}",
+                                    path.display(),
+                                    baked.animation_paths.len(),
+                                    baked.skeleton_path.display()
+                                );
+                                self.editor.asset_browser.needs_refresh = true;
+                            }
+                            Err(error) => log::error!("glTF -> .ozz bake failed: {error}"),
+                        }
+                    }
                     AssetAction::None => {}
                 }
             }
@@ -1302,6 +1354,7 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                             t.mesh_renderer = Some(MeshRendererComponent {
                                 mesh: MeshKind::Cube,
                                 material: MaterialData::default(),
+                                morph_weights: Vec::new(),
                             });
                             self.editor.commands.push_and_execute(
                                 EditorCommand::CreateNode {
@@ -1319,6 +1372,7 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                             t.mesh_renderer = Some(MeshRendererComponent {
                                 mesh: MeshKind::Sphere,
                                 material: MaterialData::default(),
+                                morph_weights: Vec::new(),
                             });
                             self.editor.commands.push_and_execute(
                                 EditorCommand::CreateNode {
@@ -1374,6 +1428,8 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
 
         // Build 3D scene draw list for Vulkan offscreen pass
         let mut items = Vec::new();
+        let mut skin_palettes: Vec<[[f32; 4]; 4]> = Vec::new();
+        let mut frame_morph_weights: Vec<f32> = Vec::new();
         let mut light_dir = Vec3::new(0.4, 0.85, 0.4).normalize();
         let mut light_color = [1.0, 0.98, 0.95];
         let mut point_light_pos = [0.0f32; 3];
@@ -1490,20 +1546,97 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                     }
                 }
             }
+            if node.raycast_sensor.is_some() {
+                // AI lidar preview: draw every sensor ray up to its hit point
+                // (or max distance) and mark hit points with small crosses.
+                let rays = self.engine.scene.raycast_sensor(id);
+                if !rays.is_empty() {
+                    let is_sel = self.editor.selected_node == Some(id)
+                        || self.editor.selected_nodes.contains(&id);
+                    let mut beams = Vec::with_capacity(rays.len());
+                    let mut hits = Vec::new();
+                    for ray in &rays {
+                        let end = ray.end();
+                        beams.push((ray.origin.to_array(), end.to_array()));
+                        if ray.hit {
+                            let r = (ray.distance * 0.03).clamp(0.04, 0.18);
+                            hits.push((
+                                (end - Vec3::X * r).to_array(),
+                                (end + Vec3::X * r).to_array(),
+                            ));
+                            hits.push((
+                                (end - Vec3::Y * r).to_array(),
+                                (end + Vec3::Y * r).to_array(),
+                            ));
+                        }
+                    }
+                    light_gizmos.push(DebugLineList {
+                        segments: beams,
+                        color: if is_sel {
+                            [1.0, 0.72, 0.15, 0.95]
+                        } else {
+                            [0.25, 0.75, 1.0, 0.8]
+                        },
+                    });
+                    if !hits.is_empty() {
+                        light_gizmos.push(DebugLineList {
+                            segments: hits,
+                            color: [0.35, 1.0, 0.5, 0.95],
+                        });
+                    }
+                }
+            }
             if let Some(mr) = &node.mesh_renderer {
                 let mesh_key = self.editor.mesh_cache.key_for(
                     &mr.mesh,
                     self.editor.vfs.project_root(),
                     &self.editor.trusted_external_models,
                 );
-                let (bmin, bmax) = self
-                    .editor
-                    .mesh_cache
-                    .cpu_meshes
-                    .get(&mesh_key)
+                let cpu_mesh = self.editor.mesh_cache.cpu_meshes.get(&mesh_key);
+                let (bmin, bmax) = cpu_mesh
                     .map(|m| (m.bounds_min.to_array(), m.bounds_max.to_array()))
                     .unwrap_or(([-0.5; 3], [0.5; 3]));
                 let model = self.engine.scene.world_matrix(id).to_cols_array_2d();
+                let (skin_offset, skin_count) = cpu_mesh
+                    .and_then(|mesh| mesh.skin.as_ref())
+                    .and_then(|skin| self.engine.scene.skin_palette(id, skin))
+                    .filter(|palette| {
+                        !palette.is_empty()
+                            && skin_palettes
+                                .len()
+                                .checked_add(palette.len())
+                                .is_some_and(|len| len <= MAX_SCENE_SKIN_MATRICES)
+                    })
+                    .map(|palette| {
+                        let offset = skin_palettes.len() as u32;
+                        let count = palette.len() as u32;
+                        skin_palettes.extend(palette.iter().map(|m| m.to_cols_array_2d()));
+                        (offset, count)
+                    })
+                    .unwrap_or((0, 0));
+                let (morph_offset, morph_count) = cpu_mesh
+                    .filter(|mesh| mesh.morph_target_count > 0)
+                    .and_then(|mesh| {
+                        let count = mesh.morph_target_count;
+                        let weights: Vec<f32> = (0..count)
+                            .map(|i| {
+                                if mr.morph_weights.is_empty() {
+                                    mesh.default_morph_weights.get(i).copied().unwrap_or(0.0)
+                                } else {
+                                    mr.morph_weights.get(i).copied().unwrap_or_else(|| {
+                                        mesh.default_morph_weights.get(i).copied().unwrap_or(0.0)
+                                    })
+                                }
+                            })
+                            .collect();
+                        let len = frame_morph_weights.len().checked_add(count)?;
+                        (len <= MAX_SCENE_MORPH_WEIGHTS).then(|| {
+                            let offset = frame_morph_weights.len() as u32;
+                            frame_morph_weights.extend(weights);
+                            (offset, count as u32)
+                        })
+                    })
+                    .unwrap_or((0, 0));
                 items.push(SceneDrawItem {
                     mesh_key,
                     model,
@@ -1514,6 +1647,10 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
                         || self.editor.selected_nodes.contains(&id),
                     bounds_min: bmin,
                     bounds_max: bmax,
+                    skin_offset,
+                    skin_count,
+                    morph_offset,
+                    morph_count,
                 });
             }
         }
@@ -1646,6 +1783,8 @@ impl<'a, 'b> EditorTabViewer<'a, 'b> {
             meshes_to_upload,
             items,
             debug_lines,
+            skin_palettes,
+            morph_weights: frame_morph_weights,
         });
     }
 }
@@ -1840,6 +1979,7 @@ impl GameCallbacks for FEngineEditor {
                         t.mesh_renderer = Some(MeshRendererComponent {
                             mesh: MeshKind::Cube,
                             material: MaterialData::default(),
+                            morph_weights: Vec::new(),
                         });
                         self.commands.push_and_execute(
                             EditorCommand::CreateNode {
@@ -1857,6 +1997,7 @@ impl GameCallbacks for FEngineEditor {
                         t.mesh_renderer = Some(MeshRendererComponent {
                             mesh: MeshKind::Sphere,
                             material: MaterialData::default(),
+                            morph_weights: Vec::new(),
                         });
                         self.commands.push_and_execute(
                             EditorCommand::CreateNode {
@@ -1874,6 +2015,7 @@ impl GameCallbacks for FEngineEditor {
                         t.mesh_renderer = Some(MeshRendererComponent {
                             mesh: MeshKind::Plane,
                             material: MaterialData::default(),
+                            morph_weights: Vec::new(),
                         });
                         self.commands.push_and_execute(
                             EditorCommand::CreateNode {

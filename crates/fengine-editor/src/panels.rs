@@ -6,7 +6,8 @@ use fengine_core::{clear_engine_logs, snapshot_engine_logs};
 use fengine_math::Transform;
 use fengine_scene::{
     LightComponent, LightKind, MaterialData, MeshKind, MeshRendererComponent, Node, NodeId,
-    PhysicsBodyType, PhysicsComponent, SceneWorld, ScriptComponent,
+    PhysicsBodyType, PhysicsComponent, RaycastSensorComponent, SceneWorld, ScriptComponent,
+    SkeletonComponent, StateExtractorComponent,
 };
 use fengine_vfs::{AssetEntry, AssetKind, VfsManager};
 
@@ -235,6 +236,7 @@ fn node_context_menu(
             template.mesh_renderer = Some(MeshRendererComponent {
                 mesh: MeshKind::Cube,
                 material: MaterialData::default(),
+                morph_weights: Vec::new(),
             });
             commands.push_and_execute(
                 EditorCommand::CreateNode {
@@ -252,6 +254,7 @@ fn node_context_menu(
             template.mesh_renderer = Some(MeshRendererComponent {
                 mesh: MeshKind::Sphere,
                 material: MaterialData::default(),
+                morph_weights: Vec::new(),
             });
             commands.push_and_execute(
                 EditorCommand::CreateNode {
@@ -462,6 +465,14 @@ pub fn show_inspector(
                 ui.add(
                     egui::Slider::new(&mut edited.material.roughness, 0.05..=1.0).text("Roughness"),
                 );
+                if !edited.morph_weights.is_empty() {
+                    ui.label("Morph Targets:");
+                    for (i, weight) in edited.morph_weights.iter_mut().enumerate() {
+                        ui.add(
+                            egui::Slider::new(weight, 0.0..=1.0).text(format!("Target {i}")),
+                        );
+                    }
+                }
                 if ui.button("Remove MeshRenderer").clicked() {
                     remove = true;
                 }
@@ -633,6 +644,266 @@ pub fn show_inspector(
             }
         }
 
+        // Skeleton Component (ozz skeletal animation)
+        if let Some(skeleton) = node.skeleton.take() {
+            let mut edited = skeleton.clone();
+            let mut remove = false;
+            ui.collapsing("Skeleton (ozz)", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Skeleton:");
+                    ui.text_edit_singleline(&mut edited.skeleton_path);
+                    if ui.button("...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("ozz", &["ozz"])
+                            .pick_file()
+                        {
+                            edited.skeleton_path = p.to_string_lossy().to_string();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Animation:");
+                    let mut animation_path = edited.animation_path.clone().unwrap_or_default();
+                    if ui.text_edit_singleline(&mut animation_path).changed() {
+                        edited.animation_path = if animation_path.trim().is_empty() {
+                            None
+                        } else {
+                            Some(animation_path)
+                        };
+                    }
+                    if ui.button("...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("ozz", &["ozz"])
+                            .pick_file()
+                        {
+                            edited.animation_path = Some(p.to_string_lossy().to_string());
+                        }
+                    }
+                    if ui.button("Clear").clicked() {
+                        edited.animation_path = None;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Morph Clip:");
+                    let mut morph_path = edited.morph_animation_path.clone().unwrap_or_default();
+                    if ui.text_edit_singleline(&mut morph_path).changed() {
+                        edited.morph_animation_path = if morph_path.trim().is_empty() {
+                            None
+                        } else {
+                            Some(morph_path)
+                        };
+                    }
+                    if ui.button("...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("morph clip", &["json"])
+                            .pick_file()
+                        {
+                            edited.morph_animation_path = Some(p.to_string_lossy().to_string());
+                        }
+                    }
+                    if ui.button("Clear").clicked() {
+                        edited.morph_animation_path = None;
+                    }
+                });
+                ui.add(
+                    egui::DragValue::new(&mut edited.playback_speed)
+                        .speed(0.05)
+                        .prefix("Playback Speed: "),
+                );
+                ui.checkbox(&mut edited.looping, "Looping");
+                ui.checkbox(&mut edited.playing, "Playing");
+                ui.add(
+                    egui::DragValue::new(&mut edited.start_time)
+                        .speed(0.05)
+                        .prefix("Start Time: "),
+                );
+                ui.label(
+                    RichText::new(
+                        "Paths reference .ozz resources exported with the official ozz tools.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                if ui.button("Remove Skeleton").clicked() {
+                    remove = true;
+                }
+            });
+            if remove {
+                commands.push_and_execute(
+                    EditorCommand::SetSkeleton {
+                        node: node_id,
+                        old: Some(skeleton),
+                        new: None,
+                    },
+                    world,
+                    selected,
+                );
+            } else if edited != skeleton {
+                commands.push_and_execute(
+                    EditorCommand::SetSkeleton {
+                        node: node_id,
+                        old: Some(skeleton),
+                        new: Some(edited),
+                    },
+                    world,
+                    selected,
+                );
+            }
+        }
+
+        // Raycast Sensor Component (AI "whiskers" / 2D lidar)
+        if let Some(sensor) = node.raycast_sensor.take() {
+            let mut edited = sensor.clone();
+            let mut remove = false;
+            ui.collapsing("Raycast Sensor (Lidar)", |ui| {
+                ui.add(
+                    egui::Slider::new(
+                        &mut edited.ray_count,
+                        1..=fengine_scene::sensors::MAX_RAYCAST_SENSOR_RAYS,
+                    )
+                    .text("Rays")
+                    .integer(),
+                );
+                ui.add(egui::Slider::new(&mut edited.fov_degrees, 0.0..=360.0).text("FOV°"));
+                ui.add(
+                    egui::Slider::new(&mut edited.max_distance, 0.1..=200.0).text("Max Distance"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Yaw°:");
+                    ui.add(egui::DragValue::new(&mut edited.yaw_degrees).speed(1.0));
+                    ui.label("Pitch°:");
+                    ui.add(egui::DragValue::new(&mut edited.pitch_degrees).speed(1.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Origin Offset:");
+                    for (label, value) in [
+                        ("X", &mut edited.origin_offset.x),
+                        ("Y", &mut edited.origin_offset.y),
+                        ("Z", &mut edited.origin_offset.z),
+                    ] {
+                        ui.add(
+                            egui::DragValue::new(value)
+                                .speed(0.05)
+                                .prefix(format!("{label}:")),
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Forward = local -Z. Rays hit Rapier colliders; the node's own rigid body is ignored.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                if ui.button("Remove Raycast Sensor").clicked() {
+                    remove = true;
+                }
+            });
+            if remove {
+                commands.push_and_execute(
+                    EditorCommand::SetRaycastSensor {
+                        node: node_id,
+                        old: Some(sensor),
+                        new: None,
+                    },
+                    world,
+                    selected,
+                );
+            } else if edited != sensor {
+                if let Some(n) = world.nodes.get_mut(node_id) {
+                    n.raycast_sensor = Some(edited);
+                }
+            }
+        }
+
+        // State Extractor Component (AI observation vector)
+        if let Some(extractor) = node.state_extractor.take() {
+            let mut edited = extractor.clone();
+            let mut remove = false;
+            ui.collapsing("State Extractor (Observation)", |ui| {
+                ui.checkbox(&mut edited.position, "Position (3)");
+                ui.checkbox(&mut edited.rotation, "Rotation quaternion (4)");
+                ui.checkbox(&mut edited.linear_velocity, "Linear velocity (3)");
+                ui.checkbox(&mut edited.angular_velocity, "Angular velocity (3)");
+                let target_label = match edited.target.and_then(|id| world.nodes.get(id)) {
+                    Some(target) => format!("Target: {}", target.name),
+                    None => "Target: none".to_string(),
+                };
+                egui::ComboBox::from_id_salt("state_extractor_target_cb")
+                    .selected_text(target_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(edited.target.is_none(), "None")
+                            .clicked()
+                        {
+                            edited.target = None;
+                        }
+                        let ids: Vec<NodeId> = world.nodes.keys().collect();
+                        for id in ids {
+                            if id == node_id {
+                                continue;
+                            }
+                            let Some(candidate) = world.nodes.get(id) else {
+                                continue;
+                            };
+                            if ui
+                                .selectable_label(
+                                    edited.target == Some(id),
+                                    format!("{}##{id:?}", candidate.name),
+                                )
+                                .clicked()
+                            {
+                                edited.target = Some(id);
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new(
+                        "Target adds relative vector (3) + distance (1); a missing target adds four zeros.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                if ui.button("Remove State Extractor").clicked() {
+                    remove = true;
+                }
+            });
+            if remove {
+                commands.push_and_execute(
+                    EditorCommand::SetStateExtractor {
+                        node: node_id,
+                        old: Some(extractor),
+                        new: None,
+                    },
+                    world,
+                    selected,
+                );
+            } else if edited != extractor {
+                if let Some(n) = world.nodes.get_mut(node_id) {
+                    n.state_extractor = Some(edited);
+                }
+            }
+        }
+
+        // Live preview of the combined observation vector for this node.
+        let preview = world.observation(node_id);
+        if !preview.is_empty() {
+            ui.collapsing("Observation Preview", |ui| {
+                ui.label(format!(
+                    "{} values: state extractor, then raycast distances",
+                    preview.len()
+                ));
+                let text = preview
+                    .iter()
+                    .map(|value| format!("{value:.3}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    ui.monospace(format!("[{text}]"));
+                });
+            });
+        }
+
         ui.separator();
         ui.menu_button("+ Add Component", |ui| {
             if world
@@ -648,6 +919,7 @@ pub fn show_inspector(
                         new: Some(MeshRendererComponent {
                             mesh: MeshKind::Cube,
                             material: MaterialData::default(),
+                            morph_weights: Vec::new(),
                         }),
                     },
                     world,
@@ -702,6 +974,57 @@ pub fn show_inspector(
                 );
                 ui.close();
             }
+            if world
+                .nodes
+                .get(node_id)
+                .is_some_and(|n| n.skeleton.is_none())
+                && ui.button("Skeleton (ozz)").clicked()
+            {
+                commands.push_and_execute(
+                    EditorCommand::SetSkeleton {
+                        node: node_id,
+                        old: None,
+                        new: Some(SkeletonComponent::default()),
+                    },
+                    world,
+                    selected,
+                );
+                ui.close();
+            }
+            if world
+                .nodes
+                .get(node_id)
+                .is_some_and(|n| n.raycast_sensor.is_none())
+                && ui.button("Raycast Sensor (Lidar)").clicked()
+            {
+                commands.push_and_execute(
+                    EditorCommand::SetRaycastSensor {
+                        node: node_id,
+                        old: None,
+                        new: Some(RaycastSensorComponent::default()),
+                    },
+                    world,
+                    selected,
+                );
+                ui.close();
+            }
+            if world
+                .nodes
+                .get(node_id)
+                .is_some_and(|n| n.state_extractor.is_none())
+                && ui.button("State Extractor (Observation)").clicked()
+            {
+                commands.push_and_execute(
+                    EditorCommand::SetStateExtractor {
+                        node: node_id,
+                        old: None,
+                        new: Some(StateExtractorComponent::default()),
+                    },
+                    world,
+                    selected,
+                );
+                ui.close();
+            }
         });
     });
 }
@@ -746,6 +1069,7 @@ pub enum AssetAction {
     ImportGltf(PathBuf),
     OpenScene(PathBuf),
     AttachScript(PathBuf),
+    BakeOzz(PathBuf),
 }
 
 pub fn show_asset_browser(
@@ -1018,6 +1342,10 @@ pub fn show_asset_browser(
                             }
                             _ => {}
                         }
+                        ui.close();
+                    }
+                    if entry.kind == AssetKind::Model && ui.button("Bake to .ozz").clicked() {
+                        action = AssetAction::BakeOzz(entry.abs_path.clone());
                         ui.close();
                     }
                     ui.separator();

@@ -1,0 +1,7 @@
+{
+  "name": "FEngine RL Demo",
+  "engine_version": "0.1.0",
+  "default_scene": "scenes/race.fscene.json",
+  "entry_script": "scripts/drive.luau",
+  "assets_dir": "assets"
+}

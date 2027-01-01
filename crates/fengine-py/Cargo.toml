@@ -1,0 +1,24 @@
+[package]
+name = "fengine-py"
+version.workspace = true
+edition.workspace = true
+description = "PyO3 + rust-numpy bridge: FEngine vectorised RL environment for Python"
+
+[lib]
+name = "fengine"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Enabled by maturin when building the Python extension module. Plain
+# `cargo check` / `cargo test` builds without it so the test binary can link
+# against the local libpython.
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+fengine-math = { path = "../fengine-math" }
+fengine-sim = { path = "../fengine-sim" }
+numpy = { workspace = true }
+pyo3 = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

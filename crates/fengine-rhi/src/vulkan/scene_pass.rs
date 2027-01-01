@@ -5,7 +5,10 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 
 use crate::shader::compile_wgsl_to_spirv;
-use crate::{RhiError, SceneFrameDrawData, SceneMeshUpload, SceneVertex};
+use crate::{
+    RhiError, SceneFrameDrawData, SceneMeshUpload, SceneMorphDelta, SceneVertex,
+    MAX_SCENE_MORPH_WEIGHTS, MAX_SCENE_SKIN_MATRICES,
+};
 
 const SCENE_PBR_WGSL: &str = r#"
 struct FrameUbo {
@@ -20,6 +23,20 @@ struct FrameUbo {
 @group(0) @binding(0)
 var<uniform> frame: FrameUbo;
 
+@group(0) @binding(1)
+var<storage, read> skin_palette: array<mat4x4<f32>>;
+
+struct MorphDelta {
+    position: vec4<f32>,
+    normal: vec4<f32>,
+};
+
+@group(0) @binding(2)
+var<storage, read> morph_weights: array<f32>;
+
+@group(2) @binding(0)
+var<storage, read> morph_deltas: array<MorphDelta>;
+
 @group(1) @binding(0)
 var u_albedo: texture_2d<f32>;
 @group(1) @binding(1)
@@ -29,6 +46,10 @@ struct PushConstants {
     model: mat4x4<f32>,
     base_color: vec4<f32>,
     metallic_roughness: vec4<f32>,
+    // x = palette offset, y = palette matrix count, zw = padding
+    skin_range: vec4<u32>,
+    // x = morph weight offset, y = morph target count, zw = padding
+    morph_range: vec4<u32>,
 };
 
 var<push_constant> pc: PushConstants;
@@ -38,6 +59,14 @@ struct VsIn {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
+    @location(4) joints0: vec4<u32>,
+    @location(5) weights0: vec4<f32>,
+    @location(6) joints1: vec4<u32>,
+    @location(7) weights1: vec4<f32>,
+    @location(8) joints2: vec4<u32>,
+    @location(9) weights2: vec4<f32>,
+    @location(10) joints3: vec4<u32>,
+    @location(11) weights3: vec4<f32>,
 };
 
 struct VsOut {
@@ -48,15 +77,58 @@ struct VsOut {
     @location(3) color: vec4<f32>,
 };
 
+fn accumulate_skin(
+    base: u32,
+    max_index: u32,
+    joints: vec4<u32>,
+    weights: vec4<f32>,
+    current: mat4x4<f32>,
+) -> mat4x4<f32> {
+    var result = current;
+    result = result + skin_palette[base + min(joints.x, max_index)] * weights.x;
+    result = result + skin_palette[base + min(joints.y, max_index)] * weights.y;
+    result = result + skin_palette[base + min(joints.z, max_index)] * weights.z;
+    result = result + skin_palette[base + min(joints.w, max_index)] * weights.w;
+    return result;
+}
+
 @vertex
-fn vs_main(in: VsIn) -> VsOut {
+fn vs_main(in: VsIn, @builtin(vertex_index) vertex_index: u32) -> VsOut {
     var out: VsOut;
-    let world_p = pc.model * vec4<f32>(in.pos, 1.0);
+    var morphed_pos = in.pos;
+    var morphed_normal = in.normal;
+    let morph_count = pc.morph_range.y;
+    if (morph_count > 0u) {
+        let morph_base = pc.morph_range.x;
+        for (var i = 0u; i < morph_count; i = i + 1u) {
+            let weight = morph_weights[morph_base + i];
+            let delta = morph_deltas[vertex_index * morph_count + i];
+            morphed_pos = morphed_pos + delta.position.xyz * weight;
+            morphed_normal = morphed_normal + delta.normal.xyz * weight;
+        }
+    }
+    var local_pos = vec4<f32>(morphed_pos, 1.0);
+    var local_normal = vec4<f32>(morphed_normal, 0.0);
+    let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    let weight_sum = dot(in.weights0, ones) + dot(in.weights1, ones)
+        + dot(in.weights2, ones) + dot(in.weights3, ones);
+    if (pc.skin_range.y > 0u && weight_sum > 0.0) {
+        let base = pc.skin_range.x;
+        let max_index = pc.skin_range.y - 1u;
+        var skin = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+        skin = accumulate_skin(base, max_index, in.joints0, in.weights0, skin);
+        skin = accumulate_skin(base, max_index, in.joints1, in.weights1, skin);
+        skin = accumulate_skin(base, max_index, in.joints2, in.weights2, skin);
+        skin = accumulate_skin(base, max_index, in.joints3, in.weights3, skin);
+        local_pos = skin * local_pos;
+        local_normal = skin * local_normal;
+    }
+    let world_p = pc.model * vec4<f32>(local_pos.xyz, 1.0);
     var clip = frame.view_proj * world_p;
     clip.y = -clip.y;
     out.clip_pos = clip;
     out.world_pos = world_p.xyz;
-    out.world_normal = normalize((pc.model * vec4<f32>(in.normal, 0.0)).xyz);
+    out.world_normal = normalize((pc.model * vec4<f32>(local_normal.xyz, 0.0)).xyz);
     out.uv = in.uv;
     out.color = in.color;
     return out;
@@ -166,6 +238,8 @@ struct MeshPush {
     model: [[f32; 4]; 4],
     base_color: [f32; 4],
     metallic_roughness: [f32; 4],
+    skin_range: [u32; 4],
+    morph_range: [u32; 4],
 }
 
 #[repr(C)]
@@ -195,6 +269,10 @@ struct GpuMesh {
     ib_mem: vk::DeviceMemory,
     index_count: u32,
     texture: Option<GpuTexture>,
+    morph_buf: vk::Buffer,
+    morph_mem: vk::DeviceMemory,
+    morph_ds: vk::DescriptorSet,
+    morph_count: u32,
 }
 
 struct OffscreenTarget {
@@ -218,6 +296,10 @@ pub struct Scene3DVulkanPass {
     tex_sampler: vk::Sampler,
     white_texture: GpuTexture,
     ubo_buffers: Vec<(vk::Buffer, vk::DeviceMemory, vk::DescriptorSet)>,
+    skin_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    morph_weight_buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
+    morph_descriptor_set_layout: vk::DescriptorSetLayout,
+    morph_descriptor_pool: vk::DescriptorPool,
     mesh_pipeline_layout: vk::PipelineLayout,
     mesh_pipeline: vk::Pipeline,
     line_pipeline_layout: vk::PipelineLayout,
@@ -243,28 +325,53 @@ impl Scene3DVulkanPass {
             width: initial_size[0].max(64),
             height: initial_size[1].max(64),
         };
-        let target = create_offscreen_target(instance, physical_device, device, render_pass, extent)?;
+        let target =
+            create_offscreen_target(instance, physical_device, device, render_pass, extent)?;
 
-        let ubo_binding = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
-        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&ubo_binding);
+        let ubo_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
+        ];
+        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&ubo_bindings);
         let descriptor_set_layout = unsafe { device.create_descriptor_set_layout(&dsl_info, None) }
             .map_err(|e| RhiError::Init(format!("scene dsl: {e}")))?;
 
-        let pool_sizes = [vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::UNIFORM_BUFFER,
-            descriptor_count: frames_in_flight as u32,
-        }];
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: frames_in_flight as u32,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: (frames_in_flight * 2) as u32,
+            },
+        ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(frames_in_flight as u32)
             .pool_sizes(&pool_sizes);
         let descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
             .map_err(|e| RhiError::Init(format!("scene dp: {e}")))?;
 
+        let skin_buffer_size =
+            (MAX_SCENE_SKIN_MATRICES * size_of::<[[f32; 4]; 4]>()) as vk::DeviceSize;
+        let morph_weight_buffer_size =
+            (MAX_SCENE_MORPH_WEIGHTS * size_of::<f32>()) as vk::DeviceSize;
         let mut ubo_buffers = Vec::with_capacity(frames_in_flight);
+        let mut skin_buffers = Vec::with_capacity(frames_in_flight);
+        let mut morph_weight_buffers = Vec::with_capacity(frames_in_flight);
         let set_layouts = [descriptor_set_layout];
         for _ in 0..frames_in_flight {
             let (buf, mem) = create_buffer(
@@ -275,22 +382,92 @@ impl Scene3DVulkanPass {
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )?;
+            let (skin_buf, skin_mem) = match create_buffer(
+                instance,
+                physical_device,
+                device,
+                skin_buffer_size,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ) {
+                Ok(buffer) => buffer,
+                Err(err) => {
+                    unsafe {
+                        device.destroy_buffer(buf, None);
+                        device.free_memory(mem, None);
+                    }
+                    return Err(err);
+                }
+            };
+            let (morph_buf, morph_mem) = match create_buffer(
+                instance,
+                physical_device,
+                device,
+                morph_weight_buffer_size,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ) {
+                Ok(buffer) => buffer,
+                Err(err) => {
+                    unsafe {
+                        device.destroy_buffer(buf, None);
+                        device.free_memory(mem, None);
+                        device.destroy_buffer(skin_buf, None);
+                        device.free_memory(skin_mem, None);
+                    }
+                    return Err(err);
+                }
+            };
             let alloc_ds = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(descriptor_pool)
                 .set_layouts(&set_layouts);
-            let ds = unsafe { device.allocate_descriptor_sets(&alloc_ds) }
-                .map_err(|e| RhiError::Init(format!("scene alloc ds: {e}")))?[0];
+            let ds = match unsafe { device.allocate_descriptor_sets(&alloc_ds) } {
+                Ok(sets) => sets[0],
+                Err(e) => {
+                    unsafe {
+                        device.destroy_buffer(buf, None);
+                        device.free_memory(mem, None);
+                        device.destroy_buffer(skin_buf, None);
+                        device.free_memory(skin_mem, None);
+                        device.destroy_buffer(morph_buf, None);
+                        device.free_memory(morph_mem, None);
+                    }
+                    return Err(RhiError::Init(format!("scene alloc ds: {e}")));
+                }
+            };
             let buf_info = [vk::DescriptorBufferInfo::default()
                 .buffer(buf)
                 .offset(0)
                 .range(size_of::<FrameUbo>() as vk::DeviceSize)];
-            let write = [vk::WriteDescriptorSet::default()
-                .dst_set(ds)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(&buf_info)];
-            unsafe { device.update_descriptor_sets(&write, &[]) };
+            let skin_info = [vk::DescriptorBufferInfo::default()
+                .buffer(skin_buf)
+                .offset(0)
+                .range(skin_buffer_size)];
+            let morph_weight_info = [vk::DescriptorBufferInfo::default()
+                .buffer(morph_buf)
+                .offset(0)
+                .range(morph_weight_buffer_size)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&buf_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&skin_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&morph_weight_info),
+            ];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
             ubo_buffers.push((buf, mem, ds));
+            skin_buffers.push((skin_buf, skin_mem));
+            morph_weight_buffers.push((morph_buf, morph_mem));
         }
 
         let tex_bindings = [
@@ -349,11 +526,32 @@ impl Scene3DVulkanPass {
             &[255, 255, 255, 255],
         )?;
 
+        let morph_binding = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX)];
+        let morph_dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&morph_binding);
+        let morph_descriptor_set_layout =
+            unsafe { device.create_descriptor_set_layout(&morph_dsl_info, None) }
+                .map_err(|e| RhiError::Init(format!("scene morph dsl: {e}")))?;
+        let morph_pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::STORAGE_BUFFER,
+            descriptor_count: 1024,
+        }];
+        let morph_pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1024)
+            .pool_sizes(&morph_pool_sizes);
+        let morph_descriptor_pool =
+            unsafe { device.create_descriptor_pool(&morph_pool_info, None) }
+                .map_err(|e| RhiError::Init(format!("scene morph dp: {e}")))?;
+
         let (mesh_pipeline_layout, mesh_pipeline) = create_mesh_pipeline(
             device,
             render_pass,
             descriptor_set_layout,
             tex_descriptor_set_layout,
+            morph_descriptor_set_layout,
         )?;
         let (line_pipeline_layout, line_pipeline) =
             create_line_pipeline(device, render_pass, descriptor_set_layout)?;
@@ -371,6 +569,10 @@ impl Scene3DVulkanPass {
             tex_sampler,
             white_texture,
             ubo_buffers,
+            skin_buffers,
+            morph_weight_buffers,
+            morph_descriptor_set_layout,
+            morph_descriptor_pool,
             mesh_pipeline_layout,
             mesh_pipeline,
             line_pipeline_layout,
@@ -405,16 +607,19 @@ impl Scene3DVulkanPass {
             return Ok(false);
         }
         unsafe {
-            device
-                .device_wait_idle()
-                .map_err(|e| RhiError::Surface(format!("device_wait_idle during viewport resize: {e}")))?;
+            device.device_wait_idle().map_err(|e| {
+                RhiError::Surface(format!("device_wait_idle during viewport resize: {e}"))
+            })?;
         }
         let new_target = create_offscreen_target(
             instance,
             physical_device,
             device,
             self.render_pass,
-            vk::Extent2D { width: w, height: h },
+            vk::Extent2D {
+                width: w,
+                height: h,
+            },
         )?;
         unsafe { destroy_offscreen_target(device, &self.target) };
         self.target = new_target;
@@ -436,10 +641,46 @@ impl Scene3DVulkanPass {
             }
             if m.vertices.len() > u32::MAX as usize
                 || m.indices.len() > u32::MAX as usize
-                || m.indices.iter().any(|&idx| idx as usize >= m.vertices.len())
+                || m.indices
+                    .iter()
+                    .any(|&idx| idx as usize >= m.vertices.len())
             {
                 return Err(RhiError::InvalidInput(format!(
                     "mesh {} has invalid or oversized vertex/index data",
+                    m.key
+                )));
+            }
+            if m.morph_count == 0 {
+                if !m.morph_deltas.is_empty() {
+                    return Err(RhiError::InvalidInput(format!(
+                        "mesh {} has morph deltas but morph_count is zero",
+                        m.key
+                    )));
+                }
+            } else {
+                let expected = m
+                    .vertices
+                    .len()
+                    .checked_mul(m.morph_count as usize)
+                    .ok_or_else(|| {
+                        RhiError::InvalidInput(format!("mesh {} morph delta count overflow", m.key))
+                    })?;
+                if m.morph_deltas.len() != expected {
+                    return Err(RhiError::InvalidInput(format!(
+                        "mesh {} has {} morph deltas (expected {})",
+                        m.key,
+                        m.morph_deltas.len(),
+                        expected
+                    )));
+                }
+            }
+            if m.morph_deltas
+                .iter()
+                .flat_map(|delta| delta.position.iter().chain(delta.normal.iter()))
+                .any(|value| !value.is_finite())
+            {
+                return Err(RhiError::InvalidInput(format!(
+                    "mesh {} has non-finite morph deltas",
                     m.key
                 )));
             }
@@ -448,12 +689,19 @@ impl Scene3DVulkanPass {
                     .checked_mul(*height as usize)
                     .and_then(|pixels| pixels.checked_mul(4))
                     .ok_or_else(|| {
-                        RhiError::InvalidInput(format!("mesh {} texture dimensions overflow", m.key))
+                        RhiError::InvalidInput(format!(
+                            "mesh {} texture dimensions overflow",
+                            m.key
+                        ))
                     })?;
                 if *width == 0 || *height == 0 || rgba.len() != expected {
                     return Err(RhiError::InvalidInput(format!(
                         "mesh {} texture has dimensions [{}, {}] and {} bytes (expected {})",
-                        m.key, width, height, rgba.len(), expected
+                        m.key,
+                        width,
+                        height,
+                        rgba.len(),
+                        expected
                     )));
                 }
             }
@@ -461,16 +709,23 @@ impl Scene3DVulkanPass {
                 .vertices
                 .len()
                 .checked_mul(size_of::<SceneVertex>())
-                .ok_or_else(|| RhiError::InvalidInput(format!("mesh {} vertex size overflow", m.key)))?;
+                .ok_or_else(|| {
+                    RhiError::InvalidInput(format!("mesh {} vertex size overflow", m.key))
+                })?;
             let index_bytes = m
                 .indices
                 .len()
                 .checked_mul(size_of::<u32>())
-                .ok_or_else(|| RhiError::InvalidInput(format!("mesh {} index size overflow", m.key)))?;
+                .ok_or_else(|| {
+                    RhiError::InvalidInput(format!("mesh {} index size overflow", m.key))
+                })?;
             let v_bytes = bytemuck::cast_slice(&m.vertices);
             let i_bytes = bytemuck::cast_slice(&m.indices);
             if v_bytes.len() != vertex_bytes || i_bytes.len() != index_bytes {
-                return Err(RhiError::InvalidInput(format!("mesh {} buffer size mismatch", m.key)));
+                return Err(RhiError::InvalidInput(format!(
+                    "mesh {} buffer size mismatch",
+                    m.key
+                )));
             }
             let (vb, vb_mem) = create_host_buffer_with_data(
                 instance,
@@ -491,6 +746,30 @@ impl Scene3DVulkanPass {
                     unsafe {
                         device.destroy_buffer(vb, None);
                         device.free_memory(vb_mem, None);
+                    }
+                    return Err(err);
+                }
+            };
+            let placeholder = [SceneMorphDelta::zeroed()];
+            let morph_bytes: &[u8] = if m.morph_deltas.is_empty() {
+                bytemuck::cast_slice(&placeholder)
+            } else {
+                bytemuck::cast_slice(&m.morph_deltas)
+            };
+            let (morph_buf, morph_mem) = match create_host_buffer_with_data(
+                instance,
+                physical_device,
+                device,
+                morph_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            ) {
+                Ok(buffer) => buffer,
+                Err(err) => {
+                    unsafe {
+                        device.destroy_buffer(vb, None);
+                        device.free_memory(vb_mem, None);
+                        device.destroy_buffer(ib, None);
+                        device.free_memory(ib_mem, None);
                     }
                     return Err(err);
                 }
@@ -517,6 +796,8 @@ impl Scene3DVulkanPass {
                                 device.free_memory(vb_mem, None);
                                 device.destroy_buffer(ib, None);
                                 device.free_memory(ib_mem, None);
+                                device.destroy_buffer(morph_buf, None);
+                                device.free_memory(morph_mem, None);
                             }
                             return Err(err);
                         }
@@ -526,6 +807,31 @@ impl Scene3DVulkanPass {
                 }
             } else {
                 None
+            };
+            let morph_ds = match create_storage_descriptor_set(
+                device,
+                self.morph_descriptor_pool,
+                self.morph_descriptor_set_layout,
+                morph_buf,
+                morph_bytes.len() as vk::DeviceSize,
+            ) {
+                Ok(ds) => ds,
+                Err(err) => {
+                    unsafe {
+                        device.destroy_buffer(vb, None);
+                        device.free_memory(vb_mem, None);
+                        device.destroy_buffer(ib, None);
+                        device.free_memory(ib_mem, None);
+                        device.destroy_buffer(morph_buf, None);
+                        device.free_memory(morph_mem, None);
+                        if let Some(tex) = texture {
+                            device.destroy_image_view(tex.view, None);
+                            device.destroy_image(tex.image, None);
+                            device.free_memory(tex.mem, None);
+                        }
+                    }
+                    return Err(err);
+                }
             };
             self.meshes.insert(
                 m.key,
@@ -538,6 +844,10 @@ impl Scene3DVulkanPass {
                         RhiError::InvalidInput(format!("mesh {} has too many indices", m.key))
                     })?,
                     texture,
+                    morph_buf,
+                    morph_mem,
+                    morph_ds,
+                    morph_count: m.morph_count,
                 },
             );
         }
@@ -563,9 +873,24 @@ impl Scene3DVulkanPass {
         let _ = ubo_buf;
         let ubo_data = FrameUbo {
             view_proj: scene.view_proj,
-            camera_pos: [scene.camera_pos[0], scene.camera_pos[1], scene.camera_pos[2], 1.0],
-            light_dir: [scene.light_dir[0], scene.light_dir[1], scene.light_dir[2], 0.0],
-            light_color: [scene.light_color[0], scene.light_color[1], scene.light_color[2], 1.0],
+            camera_pos: [
+                scene.camera_pos[0],
+                scene.camera_pos[1],
+                scene.camera_pos[2],
+                1.0,
+            ],
+            light_dir: [
+                scene.light_dir[0],
+                scene.light_dir[1],
+                scene.light_dir[2],
+                0.0,
+            ],
+            light_color: [
+                scene.light_color[0],
+                scene.light_color[1],
+                scene.light_color[2],
+                1.0,
+            ],
             point_light_pos_range: [
                 scene.point_light_pos[0],
                 scene.point_light_pos[1],
@@ -594,6 +919,39 @@ impl Scene3DVulkanPass {
                 size_of::<FrameUbo>(),
             );
             device.unmap_memory(ubo_mem);
+        }
+        if !scene.skin_palettes.is_empty() {
+            let (skin_buf, skin_mem) = self.skin_buffers[frame_idx];
+            let _ = skin_buf;
+            let palette_bytes = bytemuck::cast_slice(&scene.skin_palettes);
+            let byte_len = palette_bytes.len() as vk::DeviceSize;
+            unsafe {
+                let ptr = device
+                    .map_memory(skin_mem, 0, byte_len, vk::MemoryMapFlags::empty())
+                    .map_err(|e| RhiError::Surface(format!("map skin palette: {e}")))?;
+                std::ptr::copy_nonoverlapping(
+                    palette_bytes.as_ptr(),
+                    ptr as *mut u8,
+                    byte_len as usize,
+                );
+                device.unmap_memory(skin_mem);
+            }
+        }
+        if !scene.morph_weights.is_empty() {
+            let (_morph_buf, morph_mem) = self.morph_weight_buffers[frame_idx];
+            let weight_bytes = bytemuck::cast_slice(&scene.morph_weights);
+            let byte_len = weight_bytes.len() as vk::DeviceSize;
+            unsafe {
+                let ptr = device
+                    .map_memory(morph_mem, 0, byte_len, vk::MemoryMapFlags::empty())
+                    .map_err(|e| RhiError::Surface(format!("map morph weights: {e}")))?;
+                std::ptr::copy_nonoverlapping(
+                    weight_bytes.as_ptr(),
+                    ptr as *mut u8,
+                    byte_len as usize,
+                );
+                device.unmap_memory(morph_mem);
+            }
         }
 
         let clear_values = [
@@ -663,10 +1021,29 @@ impl Scene3DVulkanPass {
                         &[tex_ds],
                         &[],
                     );
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.mesh_pipeline_layout,
+                        2,
+                        &[gpu_mesh.morph_ds],
+                        &[],
+                    );
                     let push = MeshPush {
                         model: item.model,
                         base_color: item.base_color,
                         metallic_roughness: [item.metallic, item.roughness, 0.0, 0.0],
+                        skin_range: [item.skin_offset, item.skin_count, 0, 0],
+                        morph_range: [
+                            item.morph_offset,
+                            if item.morph_count > 0 {
+                                gpu_mesh.morph_count
+                            } else {
+                                0
+                            },
+                            0,
+                            0,
+                        ],
                     };
                     device.cmd_push_constants(
                         cmd,
@@ -716,8 +1093,8 @@ impl Scene3DVulkanPass {
                 let bmax = fengine_math::Vec3::from_array(item.bounds_max);
                 let center = (bmin + bmax) * 0.5;
                 let size = (bmax - bmin) * 1.02;
-                let local_box =
-                    fengine_math::Mat4::from_translation(center) * fengine_math::Mat4::from_scale(size);
+                let local_box = fengine_math::Mat4::from_translation(center)
+                    * fengine_math::Mat4::from_scale(size);
                 let world_box = fengine_math::Mat4::from_cols_array_2d(&item.model) * local_box;
 
                 let push = LinePush {
@@ -738,7 +1115,8 @@ impl Scene3DVulkanPass {
             // 3. Draw dynamic debug lines (e.g. physics trajectory prediction)
             if !scene.debug_lines.is_empty() {
                 let mut all_verts: Vec<LineVertex> = Vec::new();
-                let mut ranges: Vec<(u32, u32, [f32; 4])> = Vec::with_capacity(scene.debug_lines.len());
+                let mut ranges: Vec<(u32, u32, [f32; 4])> =
+                    Vec::with_capacity(scene.debug_lines.len());
                 for list in &scene.debug_lines {
                     let first = u32::try_from(all_verts.len()).map_err(|_| {
                         RhiError::InvalidInput("debug line vertex count overflow".into())
@@ -772,10 +1150,13 @@ impl Scene3DVulkanPass {
                             device.destroy_buffer(old_b, None);
                             device.free_memory(old_m, None);
                         }
-                    let cap = needed
-                        .max(1024)
-                        .checked_next_power_of_two()
-                        .ok_or_else(|| RhiError::InvalidInput("debug line buffer is too large".into()))?;
+                        let cap =
+                            needed
+                                .max(1024)
+                                .checked_next_power_of_two()
+                                .ok_or_else(|| {
+                                    RhiError::InvalidInput("debug line buffer is too large".into())
+                                })?;
                         let (b, m) = create_buffer(
                             instance,
                             physical_device,
@@ -844,7 +1225,37 @@ impl Scene3DVulkanPass {
             || scene.point_light_color.iter().any(|v| !v.is_finite())
             || scene.clear_color.iter().any(|v| !v.is_finite())
         {
-            return Err(RhiError::InvalidInput("scene frame contains non-finite values".into()));
+            return Err(RhiError::InvalidInput(
+                "scene frame contains non-finite values".into(),
+            ));
+        }
+        if scene.skin_palettes.len() > MAX_SCENE_SKIN_MATRICES {
+            return Err(RhiError::InvalidInput(format!(
+                "scene skin palette has {} matrices (limit {MAX_SCENE_SKIN_MATRICES})",
+                scene.skin_palettes.len()
+            )));
+        }
+        if scene
+            .skin_palettes
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|v| !v.is_finite())
+        {
+            return Err(RhiError::InvalidInput(
+                "scene skin palette contains non-finite values".into(),
+            ));
+        }
+        if scene.morph_weights.len() > MAX_SCENE_MORPH_WEIGHTS {
+            return Err(RhiError::InvalidInput(format!(
+                "scene morph weights count is {} (limit {MAX_SCENE_MORPH_WEIGHTS})",
+                scene.morph_weights.len()
+            )));
+        }
+        if scene.morph_weights.iter().any(|v| !v.is_finite()) {
+            return Err(RhiError::InvalidInput(
+                "scene morph weights contain non-finite values".into(),
+            ));
         }
         for item in &scene.items {
             if item.model.iter().flatten().any(|v| !v.is_finite())
@@ -859,11 +1270,70 @@ impl Scene3DVulkanPass {
                     item.mesh_key
                 )));
             }
-            if item.bounds_min.iter().zip(item.bounds_max.iter()).any(|(min, max)| min > max) {
+            if item
+                .bounds_min
+                .iter()
+                .zip(item.bounds_max.iter())
+                .any(|(min, max)| min > max)
+            {
                 return Err(RhiError::InvalidInput(format!(
                     "scene draw item for mesh {} has inverted bounds",
                     item.mesh_key
                 )));
+            }
+            if item.skin_count > 0 {
+                let end = item
+                    .skin_offset
+                    .checked_add(item.skin_count)
+                    .map(|end| end as usize)
+                    .ok_or_else(|| {
+                        RhiError::InvalidInput(format!(
+                            "scene draw item for mesh {} has an overflowing skin palette range",
+                            item.mesh_key
+                        ))
+                    })?;
+                if end > scene.skin_palettes.len() {
+                    return Err(RhiError::InvalidInput(format!(
+                        "scene draw item for mesh {} references skin palette range {}..{} of {}",
+                        item.mesh_key,
+                        item.skin_offset,
+                        end,
+                        scene.skin_palettes.len()
+                    )));
+                }
+            }
+            if item.morph_count > 0 {
+                let Some(mesh) = self.meshes.get(&item.mesh_key) else {
+                    return Err(RhiError::InvalidInput(format!(
+                        "scene draw item for mesh {} references an unloaded mesh",
+                        item.mesh_key
+                    )));
+                };
+                if mesh.morph_count != item.morph_count {
+                    return Err(RhiError::InvalidInput(format!(
+                        "scene draw item for mesh {} has morph_count {} but the mesh has {}",
+                        item.mesh_key, item.morph_count, mesh.morph_count
+                    )));
+                }
+                let end = item
+                    .morph_offset
+                    .checked_add(item.morph_count)
+                    .map(|end| end as usize)
+                    .ok_or_else(|| {
+                        RhiError::InvalidInput(format!(
+                            "scene draw item for mesh {} has an overflowing morph weight range",
+                            item.mesh_key
+                        ))
+                    })?;
+                if end > scene.morph_weights.len() {
+                    return Err(RhiError::InvalidInput(format!(
+                        "scene draw item for mesh {} references morph weights {}..{} of {}",
+                        item.mesh_key,
+                        item.morph_offset,
+                        end,
+                        scene.morph_weights.len()
+                    )));
+                }
             }
         }
         let debug_vertex_count = scene
@@ -885,9 +1355,13 @@ impl Scene3DVulkanPass {
             })
             .ok_or_else(|| RhiError::InvalidInput("invalid or oversized debug line data".into()))?;
         if debug_vertex_count > u32::MAX as usize
-            || debug_vertex_count.checked_mul(size_of::<LineVertex>()).is_none()
+            || debug_vertex_count
+                .checked_mul(size_of::<LineVertex>())
+                .is_none()
         {
-            return Err(RhiError::InvalidInput("debug line data exceeds Vulkan limits".into()));
+            return Err(RhiError::InvalidInput(
+                "debug line data exceeds Vulkan limits".into(),
+            ));
         }
         Ok(())
     }
@@ -912,7 +1386,11 @@ impl Scene3DVulkanPass {
                 device.free_memory(m.vb_mem, None);
                 device.destroy_buffer(m.ib, None);
                 device.free_memory(m.ib_mem, None);
+                device.destroy_buffer(m.morph_buf, None);
+                device.free_memory(m.morph_mem, None);
             }
+            device.destroy_descriptor_pool(self.morph_descriptor_pool, None);
+            device.destroy_descriptor_set_layout(self.morph_descriptor_set_layout, None);
             device.destroy_descriptor_pool(self.tex_descriptor_pool, None);
             device.destroy_image_view(self.white_texture.view, None);
             device.destroy_image(self.white_texture.image, None);
@@ -920,6 +1398,14 @@ impl Scene3DVulkanPass {
             device.destroy_sampler(self.tex_sampler, None);
             device.destroy_descriptor_set_layout(self.tex_descriptor_set_layout, None);
             for (buf, mem, _) in self.ubo_buffers.drain(..) {
+                device.destroy_buffer(buf, None);
+                device.free_memory(mem, None);
+            }
+            for (buf, mem) in self.skin_buffers.drain(..) {
+                device.destroy_buffer(buf, None);
+                device.free_memory(mem, None);
+            }
+            for (buf, mem) in self.morph_weight_buffers.drain(..) {
                 device.destroy_buffer(buf, None);
                 device.free_memory(mem, None);
             }
@@ -1069,6 +1555,7 @@ fn create_mesh_pipeline(
     render_pass: vk::RenderPass,
     dsl: vk::DescriptorSetLayout,
     tex_dsl: vk::DescriptorSetLayout,
+    morph_dsl: vk::DescriptorSetLayout,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), RhiError> {
     let spirv = compile_wgsl_to_spirv(SCENE_PBR_WGSL, "scene_pbr")?;
     let sm_info = vk::ShaderModuleCreateInfo::default().code(&spirv);
@@ -1079,7 +1566,7 @@ fn create_mesh_pipeline(
         .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
         .size(size_of::<MeshPush>() as u32)];
-    let set_layouts = [dsl, tex_dsl];
+    let set_layouts = [dsl, tex_dsl, morph_dsl];
     let layout_info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(&set_layouts)
         .push_constant_ranges(&push_ranges);
@@ -1121,6 +1608,46 @@ fn create_mesh_pipeline(
             .location(3)
             .format(vk::Format::R32G32B32A32_SFLOAT)
             .offset(32),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(4)
+            .format(vk::Format::R16G16B16A16_UINT)
+            .offset(48),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(5)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(80),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(6)
+            .format(vk::Format::R16G16B16A16_UINT)
+            .offset(56),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(7)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(96),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(8)
+            .format(vk::Format::R16G16B16A16_UINT)
+            .offset(64),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(9)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(112),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(10)
+            .format(vk::Format::R16G16B16A16_UINT)
+            .offset(72),
+        vk::VertexInputAttributeDescription::default()
+            .binding(0)
+            .location(11)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(128),
     ];
 
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
@@ -1267,9 +1794,13 @@ fn build_grid_vb(
     let ext = half as f32;
     for i in -half..=half {
         let p = i as f32;
-        verts.push(LineVertex { pos: [p, 0.0, -ext] });
+        verts.push(LineVertex {
+            pos: [p, 0.0, -ext],
+        });
         verts.push(LineVertex { pos: [p, 0.0, ext] });
-        verts.push(LineVertex { pos: [-ext, 0.0, p] });
+        verts.push(LineVertex {
+            pos: [-ext, 0.0, p],
+        });
         verts.push(LineVertex { pos: [ext, 0.0, p] });
     }
     let (buf, mem) = create_host_buffer_with_data(
@@ -1288,13 +1819,28 @@ fn build_unit_box_lines_vb(
     device: &ash::Device,
 ) -> Result<(vk::Buffer, vk::DeviceMemory, u32), RhiError> {
     let p = [
-        [-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5],
-        [-0.5, -0.5, 0.5],  [0.5, -0.5, 0.5],  [0.5, 0.5, 0.5],  [-0.5, 0.5, 0.5],
+        [-0.5, -0.5, -0.5],
+        [0.5, -0.5, -0.5],
+        [0.5, 0.5, -0.5],
+        [-0.5, 0.5, -0.5],
+        [-0.5, -0.5, 0.5],
+        [0.5, -0.5, 0.5],
+        [0.5, 0.5, 0.5],
+        [-0.5, 0.5, 0.5],
     ];
     let edges = [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
     ];
     let mut verts = Vec::with_capacity(24);
     for (a, b) in edges {
@@ -1600,6 +2146,32 @@ fn create_gpu_texture(
     })
 }
 
+fn create_storage_descriptor_set(
+    device: &ash::Device,
+    pool: vk::DescriptorPool,
+    layout: vk::DescriptorSetLayout,
+    buffer: vk::Buffer,
+    range: vk::DeviceSize,
+) -> Result<vk::DescriptorSet, RhiError> {
+    let set_layouts = [layout];
+    let alloc_ds = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&set_layouts);
+    let ds = unsafe { device.allocate_descriptor_sets(&alloc_ds) }
+        .map_err(|e| RhiError::Init(format!("scene storage ds: {e}")))?[0];
+    let info = [vk::DescriptorBufferInfo::default()
+        .buffer(buffer)
+        .offset(0)
+        .range(range)];
+    let writes = [vk::WriteDescriptorSet::default()
+        .dst_set(ds)
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .buffer_info(&info)];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+    Ok(ds)
+}
+
 fn find_memory_type(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -1617,4 +2189,15 @@ fn find_memory_type(
         }
     }
     Err(RhiError::Init("No suitable Vulkan memory type".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_shaders_compile_with_skinning() {
+        compile_wgsl_to_spirv(SCENE_PBR_WGSL, "scene_pbr").unwrap();
+        compile_wgsl_to_spirv(LINE_WGSL, "scene_lines").unwrap();
+    }
 }

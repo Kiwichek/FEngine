@@ -9,6 +9,7 @@ use fengine_rhi::{
 };
 use fengine_scene::SceneWorld;
 use fengine_script::ScriptEngine;
+use fengine_sim::World;
 use fengine_ui::UiSystem;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -175,24 +176,24 @@ struct EngineApp<G: GameCallbacks> {
     window: Option<Arc<Window>>,
     rhi: Option<RhiContext>,
     ui: Option<UiSystem>,
-    scene: SceneWorld,
+    /// Headless-safe simulation state shared with `fengine-sim`. The windowed
+    /// engine only adds input, UI, audio and rendering around it.
+    world: World,
     audio: AudioEngine,
-    script: ScriptEngine,
     last_frame: Instant,
     frame_count: u64,
     fps_smooth: f32,
-    physics_paused: bool,
-    scripts_paused: bool,
     initialized_callbacks: bool,
 }
 
 impl<G: GameCallbacks> EngineApp<G> {
     fn new(config: EngineConfig, callbacks: G) -> Self {
         let audio = AudioEngine::new();
-        let mut script = ScriptEngine::new().expect("Failed to initialize Luau ScriptEngine");
+        let mut world = World::new().expect("Failed to initialize Luau ScriptEngine");
+        let paused = !config.run_scripts_on_start;
         if config.run_scripts_on_start {
             if let Some(ref path) = config.script_path {
-                if let Err(err) = script.load_file(path) {
+                if let Err(err) = world.load_script_file(path) {
                     log::error!(
                         "Failed to load initial Luau script {}: {err}",
                         path.display()
@@ -200,8 +201,8 @@ impl<G: GameCallbacks> EngineApp<G> {
                 }
             }
         }
-        let scene = SceneWorld::new();
-        let paused = !config.run_scripts_on_start;
+        world.physics_paused = paused;
+        world.scripts_paused = paused;
 
         Self {
             config,
@@ -209,14 +210,11 @@ impl<G: GameCallbacks> EngineApp<G> {
             window: None,
             rhi: None,
             ui: None,
-            scene,
+            world,
             audio,
-            script,
             last_frame: Instant::now(),
             frame_count: 0,
             fps_smooth: 60.0,
-            physics_paused: paused,
-            scripts_paused: paused,
             initialized_callbacks: false,
         }
     }
@@ -275,16 +273,17 @@ impl<G: GameCallbacks> ApplicationHandler for EngineApp<G> {
         if !self.initialized_callbacks {
             self.initialized_callbacks = true;
             let mut scene_draw = None;
+            let world = &mut self.world;
             let mut ctx = EngineContext {
-                scene: &mut self.scene,
+                scene: &mut world.scene,
                 audio: &mut self.audio,
-                script: &mut self.script,
+                script: &mut world.script,
                 dt: 0.016,
                 fps: 60.0,
                 frame_count: 0,
                 script_path: &self.config.script_path,
-                physics_paused: &mut self.physics_paused,
-                scripts_paused: &mut self.scripts_paused,
+                physics_paused: &mut world.physics_paused,
+                scripts_paused: &mut world.scripts_paused,
                 viewport_texture_id: TextureId::User(1),
                 scene_draw: &mut scene_draw,
             };
@@ -324,31 +323,26 @@ impl<G: GameCallbacks> ApplicationHandler for EngineApp<G> {
                 let inst_fps = 1.0 / dt;
                 self.fps_smooth = self.fps_smooth * 0.92 + inst_fps * 0.08;
 
-                if !self.scripts_paused {
-                    self.script.update(dt);
-                }
-                // Animation playback is its own scene subsystem. It keeps
-                // running while physics is paused, which is useful for
-                // editor previews and for games that pause simulation only.
-                self.scene.update_animations(dt);
-                if !self.physics_paused {
-                    self.scene.step_physics(dt);
-                }
+                // One headless-safe simulation step: Luau scripts, animation
+                // sampling and Rapier3D physics live in `fengine-sim`; the
+                // windowed runtime only adds UI, audio and rendering around it.
+                self.world.step(dt);
 
                 let Some(ui) = self.ui.as_mut() else { return };
                 let Some(rhi) = self.rhi.as_mut() else { return };
 
                 let mut scene_draw: Option<SceneFrameDrawData> = None;
+                let world = &mut self.world;
                 let mut engine_ctx = EngineContext {
-                    scene: &mut self.scene,
+                    scene: &mut world.scene,
                     audio: &mut self.audio,
-                    script: &mut self.script,
+                    script: &mut world.script,
                     dt,
                     fps: self.fps_smooth,
                     frame_count: self.frame_count,
                     script_path: &self.config.script_path,
-                    physics_paused: &mut self.physics_paused,
-                    scripts_paused: &mut self.scripts_paused,
+                    physics_paused: &mut world.physics_paused,
+                    scripts_paused: &mut world.scripts_paused,
                     viewport_texture_id: TextureId::User(1),
                     scene_draw: &mut scene_draw,
                 };
